@@ -302,8 +302,13 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
-            if (GetDeviceState() == kDeviceStateListening && audio_service_.IsVoiceDetected()) {
-                esp_timer_stop(follow_up_timer_);  // they are answering: no timeout
+            if (GetDeviceState() == kDeviceStateListening && follow_up_ms_ > 0) {
+                // Wait while someone talks; after, give the server time to answer. A noise
+                // that is not speech gets no answer, so the window still closes.
+                esp_timer_stop(follow_up_timer_);  // returns an error when not running: harmless
+                if (!audio_service_.IsVoiceDetected()) {
+                    esp_timer_start_once(follow_up_timer_, 5000 * 1000);
+                }
             }
             if (GetDeviceState() == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
@@ -702,7 +707,7 @@ void Application::InitializeProtocol() {
                         } else {
 #ifdef CONFIG_IDLE_AFTER_SPEAKING
                             // Listen briefly for an answer, longer when the reply asked something
-                            follow_up_ms_ = last_reply_is_question_ ? 8000 : 4000;
+                            follow_up_ms_ = last_reply_is_question_ ? 5000 : 2000;
 #endif
                             SetDeviceState(kDeviceStateListening);
                         }
@@ -735,8 +740,11 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+                    // The server heard the answer: the reply is coming, the window is over
+                    follow_up_ms_ = 0;
+                    esp_timer_stop(follow_up_timer_);
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -1072,6 +1080,9 @@ void Application::HandleStateChangedEvent() {
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
     esp_timer_stop(follow_up_timer_);  // returns an error when not running: harmless
+    if (new_state != kDeviceStateListening) {
+        follow_up_ms_ = 0;
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1101,11 +1112,6 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
-            if (follow_up_ms_ > 0) {
-                esp_timer_start_once(follow_up_timer_, follow_up_ms_ * 1000);
-                follow_up_ms_ = 0;
-            }
-
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
                 // For auto mode, wait for the playback queue to drain before enabling
@@ -1119,6 +1125,7 @@ void Application::HandleStateChangedEvent() {
                 }
             } else {
                 ConfigureWakeWordForListening();
+                StartFollowUpWindow();
             }
             break;
         case kDeviceStateSpeaking:
@@ -1236,6 +1243,7 @@ void Application::StartListeningAudio() {
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
+    StartFollowUpWindow();
 
     ConfigureWakeWordForListening();
 
@@ -1243,6 +1251,14 @@ void Application::StartListeningAudio() {
     if (play_popup_on_listening_) {
         play_popup_on_listening_ = false;
         audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    }
+}
+
+void Application::StartFollowUpWindow() {
+    // Counted from when the board really listens, after its own voice has finished playing
+    if (follow_up_ms_ > 0) {
+        esp_timer_stop(follow_up_timer_);
+        esp_timer_start_once(follow_up_timer_, follow_up_ms_ * 1000);
     }
 }
 
