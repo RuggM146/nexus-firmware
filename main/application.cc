@@ -54,7 +54,7 @@ Application::Application() : notify_player_(audio_service_) {
                 app->Schedule([app]() {
                     // Any state change stops the timer, so we are still in the follow-up window
                     if (app->GetDeviceState() == kDeviceStateListening) {
-                        ESP_LOGI(TAG, "No reply heard after the answer: back to idle");
+                        ESP_LOGI(TAG, "Nobody spoke: back to idle");
                         app->SetDeviceState(kDeviceStateIdle);
                     }
                 });
@@ -1255,7 +1255,11 @@ void Application::StartListeningAudio() {
 }
 
 void Application::StartFollowUpWindow() {
-    // Counted from when the board really listens, after its own voice has finished playing
+    // Counted from when the board really listens, after its own voice has finished playing.
+    // After the wake word or K2 too: 5 s to start talking, or the board waited for ever.
+    if (follow_up_ms_ == 0 && listening_mode_ != kListeningModeManualStop) {
+        follow_up_ms_ = 5000;
+    }
     if (follow_up_ms_ > 0) {
         esp_timer_stop(follow_up_timer_);
         esp_timer_start_once(follow_up_timer_, follow_up_ms_ * 1000);
