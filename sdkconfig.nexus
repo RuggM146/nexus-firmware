@@ -20,3 +20,5 @@ CONFIG_CUSTOM_WAKE_WORD_DISPLAY="hey nexus"
 CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=15
 CONFIG_SR_MN_CN_NONE=y
 CONFIG_SR_MN_EN_MULTINET7_QUANT=y
+# The wake word audio reached the server and was transcribed ("Lexus"): keep it on the board
+# CONFIG_SEND_WAKE_WORD_DATA is not set
