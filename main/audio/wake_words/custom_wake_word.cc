@@ -2,6 +2,7 @@
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
+#include "settings.h"
 
 #include <esp_log.h>
 #include <esp_mn_iface.h>
@@ -99,6 +100,17 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         ParseWakenetModelConfig();
     }
 
+    // Nexus: wake word and threshold chosen in the web console (Ota::ApplyNexusSettings)
+    Settings nexus_settings("nexus", false);
+    std::string console_word = nexus_settings.GetString("wake_word");
+    std::string console_phonemes;
+    if (!console_word.empty()) {
+        console_phonemes = nexus_settings.GetString("wake_phonemes");
+        commands_.clear();
+        commands_.push_back({console_word, console_word, "wake"});
+        threshold_ = nexus_settings.GetInt("wake_threshold", 15) / 100.0f;
+    }
+
     if (models_ == nullptr || models_->num == -1) {
         ESP_LOGE(TAG, "Failed to initialize wakenet model");
         return false;
@@ -122,7 +134,14 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
-        esp_mn_commands_add(i + 1, commands_[i].command.c_str());
+        if (esp_mn_commands_add(i + 1, commands_[i].command.c_str()) != ESP_OK) {
+            ESP_LOGE(TAG, "Wake word not accepted by the model: %s", commands_[i].command.c_str());
+        }
+    }
+    // The model reads the words as English: the same command, said the Italian way, wakes it too
+    if (!console_phonemes.empty() &&
+        esp_mn_commands_phoneme_add(1, (console_word + " it").c_str(), console_phonemes.c_str()) != ESP_OK) {
+        ESP_LOGE(TAG, "Italian wake word not accepted by the model: %s", console_phonemes.c_str());
     }
     esp_mn_commands_update();
     

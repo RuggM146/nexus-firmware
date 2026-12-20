@@ -46,6 +46,24 @@ Application::Application() : notify_player_(audio_service_) {
                                                 .name = "clock_timer",
                                                 .skip_unhandled_events = true};
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    esp_timer_create_args_t follow_up_timer_args = {
+        .callback =
+            [](void* arg) {
+                Application* app = (Application*)arg;
+                app->Schedule([app]() {
+                    // Any state change stops the timer, so we are still in the follow-up window
+                    if (app->GetDeviceState() == kDeviceStateListening) {
+                        ESP_LOGI(TAG, "No reply heard after the answer: back to idle");
+                        app->SetDeviceState(kDeviceStateIdle);
+                    }
+                });
+            },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "follow_up",
+        .skip_unhandled_events = true};
+    esp_timer_create(&follow_up_timer_args, &follow_up_timer_);
 }
 
 Application::~Application() {
@@ -57,6 +75,10 @@ Application::~Application() {
     if (startup_wake_word_hint_timer_ != nullptr) {
         esp_timer_stop(startup_wake_word_hint_timer_);
         esp_timer_delete(startup_wake_word_hint_timer_);
+    }
+    if (follow_up_timer_ != nullptr) {
+        esp_timer_stop(follow_up_timer_);
+        esp_timer_delete(follow_up_timer_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -280,6 +302,9 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
+            if (GetDeviceState() == kDeviceStateListening && audio_service_.IsVoiceDetected()) {
+                esp_timer_stop(follow_up_timer_);  // they are answering: no timeout
+            }
             if (GetDeviceState() == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
@@ -538,6 +563,9 @@ void Application::CheckNewVersion() {
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
+        if (ota_->NeedsRestart()) {
+            Reboot();  // a console setting changed while the device was off
+        }
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
             // Exit the loop if done checking new version
             break;
@@ -663,6 +691,7 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
+                    last_reply_is_question_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
@@ -671,6 +700,10 @@ void Application::InitializeProtocol() {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
+#ifdef CONFIG_IDLE_AFTER_SPEAKING
+                            // Listen briefly for an answer, longer when the reply asked something
+                            follow_up_ms_ = last_reply_is_question_ ? 8000 : 4000;
+#endif
                             SetDeviceState(kDeviceStateListening);
                         }
                     }
@@ -684,8 +717,10 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    Schedule([this, display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        auto end = message.find_last_not_of(" \t\r\n\"'\u00bb)");
+                        last_reply_is_question_ = end != std::string::npos && message[end] == '?';
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -1036,6 +1071,7 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+    esp_timer_stop(follow_up_timer_);  // returns an error when not running: harmless
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1065,6 +1101,10 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+            if (follow_up_ms_ > 0) {
+                esp_timer_start_once(follow_up_timer_, follow_up_ms_ * 1000);
+                follow_up_ms_ = 0;
+            }
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1341,9 +1381,14 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     }
     ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", upgrade_url.c_str());
 
+    // Nexus updates itself unasked, maybe next to someone: announce it at half volume
+    auto codec = board.GetAudioCodec();
+    int volume = codec->output_volume();
+    codec->SetOutputVolume(volume / 2);
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download",
           Lang::Sounds::OGG_UPGRADE);
     vTaskDelay(pdMS_TO_TICKS(3000));
+    codec->SetOutputVolume(volume);
 
     SetDeviceState(kDeviceStateUpgrading);
 
@@ -1489,4 +1534,25 @@ void Application::ResetProtocol() {
         // Reset protocol
         protocol_.reset();
     });
+}
+
+void Application::CheckServerWhileIdle() {
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return;  // a conversation already sends traffic; before activation there is no network
+    }
+    Ota ota;  // ota_ only lives during activation
+    auto check = ota.CheckVersion();
+    if (!check) {
+        ESP_LOGW(TAG, "Server check failed: %s", check.error().ToString().c_str());
+        return;
+    }
+    ESP_LOGI(TAG, "Server check OK");
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return;  // someone started talking meanwhile: try again next time
+    }
+    if (ota.HasNewVersion()) {
+        UpgradeFirmware(ota.GetFirmwareUrl(), ota.GetFirmwareVersion());
+    } else if (ota.NeedsRestart()) {
+        Reboot();
+    }
 }

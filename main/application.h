@@ -113,6 +113,8 @@ public:
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
+    // Nexus: periodic version check while idle (keeps Render awake, brings updates and settings)
+    void CheckServerWhileIdle();
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
@@ -138,6 +140,10 @@ private:
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
+    // Nexus follow-up: after a reply, listen this long for an answer, then go idle
+    esp_timer_handle_t follow_up_timer_ = nullptr;
+    int follow_up_ms_ = 0;  // window to open on the next Listening state, 0 = none
+    bool last_reply_is_question_ = false;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;

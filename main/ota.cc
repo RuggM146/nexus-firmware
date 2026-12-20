@@ -3,6 +3,7 @@
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
 #include "settings.h"
+#include "ssid_manager.h"
 #include "system_info.h"
 
 #include <freertos/FreeRTOS.h>
@@ -307,6 +308,11 @@ NetworkResult<> Ota::CheckVersion() {
         ESP_LOGW(TAG, "No firmware section found!");
     }
 
+    cJSON* nexus = cJSON_GetObjectItem(root, "nexus");
+    if (cJSON_IsObject(nexus)) {
+        ApplyNexusSettings(nexus);
+    }
+
     cJSON_Delete(root);
     return {};
 }
@@ -597,4 +603,39 @@ esp_err_t Ota::Activate() {
 
     ESP_LOGI(TAG, "Activation successful");
     return ESP_OK;
+}
+
+// Nexus: wake word and Wi-Fi chosen in the web console arrive with every version check
+void Ota::ApplyNexusSettings(cJSON* nexus) {
+    Settings settings("nexus", true);
+#ifdef CONFIG_USE_CUSTOM_WAKE_WORD
+    cJSON* wake_word = cJSON_GetObjectItem(nexus, "wake_word");
+    cJSON* threshold = cJSON_GetObjectItem(nexus, "wake_threshold");
+    cJSON* phonemes = cJSON_GetObjectItem(nexus, "wake_phonemes");  // its Italian reading
+    std::string new_phonemes = cJSON_IsString(phonemes) ? phonemes->valuestring : "";
+    if (cJSON_IsString(wake_word) && wake_word->valuestring[0] != '\0' && cJSON_IsNumber(threshold)) {
+        // Compare with what the wake word engine runs: the saved values, else the build defaults
+        std::string current_word = settings.GetString("wake_word", CONFIG_CUSTOM_WAKE_WORD);
+        int current_threshold = settings.GetInt("wake_threshold", CONFIG_CUSTOM_WAKE_WORD_THRESHOLD);
+        if (current_word != wake_word->valuestring || current_threshold != threshold->valueint ||
+            settings.GetString("wake_phonemes") != new_phonemes) {
+            settings.SetString("wake_word", wake_word->valuestring);
+            settings.SetInt("wake_threshold", threshold->valueint);
+            settings.SetString("wake_phonemes", new_phonemes);
+            needs_restart_ = true;  // the wake word engine reads them at boot
+            ESP_LOGI(TAG, "New wake word from the console: %s, threshold %d", wake_word->valuestring,
+                     threshold->valueint);
+        }
+    }
+#endif
+    cJSON* wifi = cJSON_GetObjectItem(nexus, "wifi");
+    if (cJSON_IsObject(wifi)) {
+        cJSON* ssid = cJSON_GetObjectItem(wifi, "ssid");
+        cJSON* password = cJSON_GetObjectItem(wifi, "password");
+        if (cJSON_IsString(ssid) && ssid->valuestring[0] != '\0' && cJSON_IsString(password)) {
+            // Added to the known networks: the old ones stay, the device joins whichever it finds
+            SsidManager::GetInstance().AddSsid(ssid->valuestring, password->valuestring);
+            ESP_LOGI(TAG, "Wi-Fi network added from the console: %s", ssid->valuestring);
+        }
+    }
 }

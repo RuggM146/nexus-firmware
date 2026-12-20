@@ -7,6 +7,9 @@
 #include "config.h"
 
 #include <esp_log.h>
+#include <algorithm>
+#include <vector>
+#include "assets/lang_config.h"
 #include "i2c_device.h"
 #include <driver/i2c_master.h>
 #include <driver/ledc.h>
@@ -30,6 +33,7 @@ private:
     Button boot_button_;
     i2c_master_bus_handle_t i2c_bus_;
     esp_io_expander_handle_t io_expander = NULL;
+    static constexpr int kLedCount = 7;  // WS2812B ring on this board
     LcdDisplay* display_;
     EspVideo* camera_;
 
@@ -155,6 +159,70 @@ private:
         });
     }
 
+    void ChangeVolume(int delta) {
+        auto codec = GetAudioCodec();
+        int volume = std::clamp(codec->output_volume() + delta, 0, 100);
+        codec->SetOutputVolume(volume);
+        if (auto display = GetDisplay()) {
+            display->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+        }
+        // Volume bar on the ring: one LED per ~14%, any volume above 0 lights at least one
+        int lit = (volume * kLedCount + 99) / 100;
+        std::vector<StripColor> colors(kLedCount);
+        for (int i = 0; i < lit; i++) {
+            colors[i] = {0, 24, 8};
+        }
+        static_cast<CircularStrip*>(GetLed())->SetMultiColors(colors);
+        // The beep plays at the new volume, so the user hears the level
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+    }
+
+    // K1 (EXIO9) volume up, K2 (EXIO10) start/stop chat, K3 (EXIO11) volume down.
+    // They sit on the TCA9555 (active low, no interrupt line), so they are polled.
+    void InitializeExpanderButtons() {
+        xTaskCreate([](void* arg) {
+            auto* board = static_cast<CustomBoard*>(arg);
+            const uint32_t mask = IO_EXPANDER_PIN_NUM_9 | IO_EXPANDER_PIN_NUM_10 | IO_EXPANDER_PIN_NUM_11;
+            uint32_t last = mask;
+            TickType_t led_restore_at = 0;  // 0 = volume bar not shown
+            // The state at boot counts as "released", so a line already low does not fire a click
+            esp_io_expander_get_level(board->io_expander, mask, &last);
+            ESP_LOGI(TAG, "EXIO buttons at boot: K1=%d K2=%d K3=%d", !!(last & IO_EXPANDER_PIN_NUM_9),
+                     !!(last & IO_EXPANDER_PIN_NUM_10), !!(last & IO_EXPANDER_PIN_NUM_11));
+            while (true) {
+                uint32_t levels = mask;
+                if (esp_io_expander_get_level(board->io_expander, mask, &levels) == ESP_OK) {
+                    uint32_t pressed = last & ~levels & mask;  // high -> low edges
+                    if (pressed & (IO_EXPANDER_PIN_NUM_9 | IO_EXPANDER_PIN_NUM_11)) {
+                        board->ChangeVolume((pressed & IO_EXPANDER_PIN_NUM_9) ? 10 : -10);
+                        led_restore_at = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
+                    }
+                    if (pressed & IO_EXPANDER_PIN_NUM_10) {
+                        Application::GetInstance().ToggleChatState();
+                    }
+                    last = levels;
+                }
+                if (led_restore_at != 0 && (int32_t)(xTaskGetTickCount() - led_restore_at) >= 0) {
+                    led_restore_at = 0;
+                    board->GetLed()->OnStateChanged();  // back to the normal state colours
+                }
+                vTaskDelay(pdMS_TO_TICKS(30));
+            }
+        }, "exio_buttons", 4096, this, 5, nullptr);
+    }
+
+    // Render Free spins the server down after 15 min without inbound requests, and its
+    // ~1 min cold start outlasts our 10 s hello timeout: while idle, check in every 10 min.
+    // The check also brings firmware updates and the console's wake word and Wi-Fi settings.
+    void InitializeServerKeepAwake() {
+        xTaskCreate([](void*) {
+            while (true) {
+                vTaskDelay(pdMS_TO_TICKS(10 * 60 * 1000));
+                Application::GetInstance().CheckServerWhileIdle();
+            }
+        }, "server_check", 4096 * 2, nullptr, 1, nullptr);
+    }
+
     void InitializeCamera() {
         static esp_cam_ctlr_dvp_pin_config_t dvp_pin_config = {
             .data_width = CAM_CTLR_DATA_WIDTH_8,
@@ -209,10 +277,12 @@ public:
         #endif
         InitializeCamera();
         GetBacklight()->RestoreBrightness();
+        InitializeExpanderButtons();  // last: the callbacks use the display and codec
+        InitializeServerKeepAwake();
     }
 
     virtual Led* GetLed() override {
-        static CircularStrip led(BUILTIN_LED_GPIO, 6);
+        static CircularStrip led(BUILTIN_LED_GPIO, kLedCount);
         return &led;
     }
 

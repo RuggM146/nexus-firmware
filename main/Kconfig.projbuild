@@ -1078,6 +1078,14 @@ config WAKE_WORD_DETECTION_IN_LISTENING
         which allows interrupting the current conversation.
         When disabled (default), wake word detection is turned off during listening.
 
+config IDLE_AFTER_SPEAKING
+    bool "Return to idle after each reply, after a short follow-up window"
+    default n
+    help
+        After the assistant finishes speaking, listen for 8 s when the reply ended with a
+        question (4 s otherwise). If no voice is heard, go back to idle: the next question
+        then needs the wake word or a button press.
+
 config USE_AUDIO_PROCESSOR
     bool "Enable AFE Audio Processing"
     default y

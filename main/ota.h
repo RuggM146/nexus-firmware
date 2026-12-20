@@ -1,6 +1,7 @@
 #ifndef _OTA_H
 #define _OTA_H
 
+#include <cJSON.h>
 #include <cstddef>
 #include <expected>
 #include <functional>
@@ -42,11 +43,15 @@ public:
     const std::string& GetActivationMessage() const { return activation_message_; }
     const std::string& GetActivationCode() const { return activation_code_; }
     std::string GetCheckVersionUrl();
+    // Nexus: a console setting changed that only takes effect after a reboot
+    bool NeedsRestart() const { return needs_restart_; }
 
 private:
+    void ApplyNexusSettings(cJSON* nexus);
     std::string activation_message_;
     std::string activation_code_;
     bool has_new_version_ = false;
+    bool needs_restart_ = false;
     bool has_mqtt_config_ = false;
     bool has_websocket_config_ = false;
     bool has_server_time_ = false;
