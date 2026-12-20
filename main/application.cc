@@ -303,12 +303,12 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
             if (GetDeviceState() == kDeviceStateListening && follow_up_ms_ > 0) {
-                // Wait while someone talks; after, give the server time to answer. A noise
-                // that is not speech gets no answer, so the window still closes.
+                // While someone talks, up to 15 s; after, 5 s for the server to answer. Without
+                // echo cancelling a steady noise reads as voice: the cap still closes the window.
+                bool voice = audio_service_.IsVoiceDetected();
+                ESP_LOGI(TAG, "Voice %s", voice ? "on" : "off");
                 esp_timer_stop(follow_up_timer_);  // returns an error when not running: harmless
-                if (!audio_service_.IsVoiceDetected()) {
-                    esp_timer_start_once(follow_up_timer_, 5000 * 1000);
-                }
+                esp_timer_start_once(follow_up_timer_, (voice ? 15000 : 5000) * 1000);
             }
             if (GetDeviceState() == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
