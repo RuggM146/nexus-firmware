@@ -17,11 +17,17 @@
 #define AUDIO_I2S_GPIO_DOUT         GPIO_NUM_16
 #define AUDIO_CODEC_PA_PIN          GPIO_NUM_NC
 #define AUDIO_INPUT_REFERENCE       true
+#define AUDIO_INPUT_GAIN 37.5f  // the most the ES7210 has: at 30 dB a voice across the room was lost
 #define AUDIO_CODEC_ES8311_ADDR     ES8311_CODEC_DEFAULT_ADDR
 #define AUDIO_CODEC_ES7210_ADDR     ES7210_CODEC_DEFAULT_ADDR
 
 #define I2C_SCL_IO                  GPIO_NUM_10       
 #define I2C_SDA_IO                  GPIO_NUM_11        
+
+/* microSD, 1-bit; its D3 is on the I/O expander (EXIO4) with a pull-up */
+#define SD_CLK_PIN                  GPIO_NUM_40
+#define SD_CMD_PIN                  GPIO_NUM_42
+#define SD_D0_PIN                   GPIO_NUM_41
 
 #define I2C_ADDRESS                 ESP_IO_EXPANDER_I2C_TCA9555_ADDRESS_000
 

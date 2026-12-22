@@ -121,6 +121,12 @@ public:
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
+    // Plays these songs, one after the other, as soon as the answer has been spoken
+    void PlayMusic(std::deque<std::string> songs);
+    // Ends the music, the answer or the conversation: sounds are not mixed
+    void MakeRoomForAlarm();
+    // While it rings: no update or restart, and a lower bar for the wake word. Cleared to silence it.
+    static inline std::atomic<bool> alarm_ringing = false;
     AudioService& GetAudioService() { return audio_service_; }
     
     /**
@@ -142,8 +148,10 @@ private:
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     // Nexus follow-up: after a reply, listen this long for an answer, then go idle
     esp_timer_handle_t follow_up_timer_ = nullptr;
+    std::deque<std::string> music_queue_;  // songs still to play, from the memory card
     int follow_up_ms_ = 0;  // after a reply: listening window for an answer, 0 = none
     void StartFollowUpWindow();
+    void PlayNextSong();
     bool last_reply_is_question_ = false;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;

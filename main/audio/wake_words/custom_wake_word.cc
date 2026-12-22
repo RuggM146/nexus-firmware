@@ -1,4 +1,5 @@
 #include "custom_wake_word.h"
+#include "application.h"
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
@@ -11,6 +12,12 @@
 #include <cJSON.h>
 
 #define TAG "CustomWakeWord"
+
+#if CONFIG_IDF_TARGET_ESP32S3
+extern const uint8_t nexus_model[] asm("_binary_nexus_tflite_start");
+static constexpr int kNexusWindow = 10;  // probabilities averaged, as in the model's training
+static constexpr int kNexusCutoff = 80;  // %, unless the console says otherwise
+#endif
 
 CustomWakeWord::CustomWakeWord()
     : wake_word_opus_() {
@@ -111,6 +118,21 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         threshold_ = nexus_settings.GetInt("wake_threshold", 15) / 100.0f;
     }
 
+#if CONFIG_IDF_TARGET_ESP32S3
+    // multinet gives "nexus" almost the same score as noise, so it has a model of its own
+    if (console_word.empty() || strcasecmp(console_word.c_str(), "nexus") == 0) {
+        auto trained = std::make_unique<MicroWakeWord>();
+        if (trained->Initialize(nexus_model, kNexusWindow)) {
+            int cutoff = nexus_settings.GetInt("wake_cutoff", kNexusCutoff);
+            trained->SetCutoff(cutoff * 255 / 100);
+            ESP_LOGI(TAG, "Trained model for \"nexus\", from %d%%", cutoff);
+            commands_ = {{"nexus", "nexus", "wake"}};
+            trained_ = std::move(trained);
+            return true;
+        }
+    }
+#endif
+
     if (models_ == nullptr || models_->num == -1) {
         ESP_LOGE(TAG, "Failed to initialize wakenet model");
         return false;
@@ -160,9 +182,6 @@ void CustomWakeWord::OnWakeWordDetected(std::function<void(const std::string& wa
 
 std::vector<std::string> CustomWakeWord::GetWakeWords() const {
     std::vector<std::string> words;
-    if (multinet_model_data_ == nullptr) {
-        return words;
-    }
     for (const auto& command : commands_) {
         if (command.action == "wake" && !command.text.empty()) {
             words.push_back(command.text);
@@ -172,6 +191,12 @@ std::vector<std::string> CustomWakeWord::GetWakeWords() const {
 }
 
 void CustomWakeWord::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+#if CONFIG_IDF_TARGET_ESP32S3
+    if (trained_) {
+        trained_->Reset();
+    }
+#endif
     running_ = true;
 }
 
@@ -191,7 +216,7 @@ void CustomWakeWord::FeedMono(const int16_t* data, size_t samples) {
 }
 
 void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono) {
-    if (multinet_model_data_ == nullptr || data == nullptr || samples == 0) {
+    if (data == nullptr || samples == 0) {
         return;
     }
 
@@ -210,6 +235,26 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         input_buffer_.insert(input_buffer_.end(), data, data + samples);
     }
     
+#if CONFIG_IDF_TARGET_ESP32S3
+    if (trained_) {
+        bool said = trained_->Feed(input_buffer_.data(), input_buffer_.size());
+        input_buffer_.clear();
+        if (said) {
+            running_ = false;
+            Application::alarm_ringing = false;  // even if the connection then fails at once
+            last_detected_wake_word_ = commands_[0].text;
+            if (wake_word_detected_callback_) {
+                wake_word_detected_callback_(last_detected_wake_word_);
+            }
+        }
+        return;
+    }
+#endif
+    if (multinet_model_data_ == nullptr) {
+        input_buffer_.clear();
+        return;
+    }
+
     int chunksize = multinet_->get_samp_chunksize(multinet_model_data_);
     while (input_buffer_.size() >= chunksize) {
 #if CONFIG_SEND_WAKE_WORD_DATA

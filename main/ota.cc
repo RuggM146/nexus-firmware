@@ -627,6 +627,11 @@ void Ota::ApplyNexusSettings(cJSON* nexus) {
                      threshold->valueint);
         }
     }
+    cJSON* cutoff = cJSON_GetObjectItem(nexus, "wake_cutoff");  // of the model trained on "nexus"
+    if (cJSON_IsNumber(cutoff) && settings.GetInt("wake_cutoff") != cutoff->valueint) {
+        settings.SetInt("wake_cutoff", cutoff->valueint);
+        needs_restart_ = true;
+    }
 #endif
     cJSON* wifi = cJSON_GetObjectItem(nexus, "wifi");
     if (cJSON_IsObject(wifi)) {

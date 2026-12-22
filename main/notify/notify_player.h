@@ -56,6 +56,7 @@ private:
 
     static void WorkerEntry(void* arg);
     void WorkerTask();
+    bool PlayMp3(const std::string& path, uint32_t playback_id);
     bool IsCancelled(uint32_t playback_id) const;
     FinishedCallback CompleteLocked(uint32_t& playback_id);
 };

@@ -51,7 +51,7 @@ private:
     std::string activation_message_;
     std::string activation_code_;
     bool has_new_version_ = false;
-    bool needs_restart_ = false;
+    static inline bool needs_restart_ = false;  // kept until the restart: every check has its own Ota
     bool has_mqtt_config_ = false;
     bool has_websocket_config_ = false;
     bool has_server_time_ = false;

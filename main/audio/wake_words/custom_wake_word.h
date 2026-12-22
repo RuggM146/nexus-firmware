@@ -18,6 +18,9 @@
 
 #include "audio_codec.h"
 #include "wake_word.h"
+#if CONFIG_IDF_TARGET_ESP32S3
+#include "micro_wake_word.h"
+#endif
 #include "wake_word_audio_cache.h"
 
 class CustomWakeWord : public WakeWord {
@@ -54,6 +57,9 @@ private:
     int duration_ = 3000;
     float threshold_ = 0.2;
     std::deque<Command> commands_;
+#if CONFIG_IDF_TARGET_ESP32S3
+    std::unique_ptr<MicroWakeWord> trained_;  // the model made for "nexus", used instead of multinet
+#endif
  
     std::function<void(const std::string& wake_word)> wake_word_detected_callback_;
     AudioCodec* codec_ = nullptr;

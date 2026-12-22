@@ -54,7 +54,11 @@ Application::Application() : notify_player_(audio_service_) {
                 app->Schedule([app]() {
                     // Any state change stops the timer, so we are still in the follow-up window
                     if (app->GetDeviceState() == kDeviceStateListening) {
-                        ESP_LOGI(TAG, "Nobody spoke: back to idle");
+                        bool voice = app->audio_service_.IsVoiceDetected();
+                        ESP_LOGI(TAG, "%s: back to idle", voice ? "Time is up" : "Nobody spoke");
+                        if (voice && app->protocol_) {
+                            app->protocol_->SendStopListening();  // answer what was heard so far
+                        }
                         app->SetDeviceState(kDeviceStateIdle);
                     }
                 });
@@ -258,6 +262,7 @@ void Application::Run() {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
             }
+            PlayNextSong();
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
@@ -283,7 +288,8 @@ void Application::Run() {
             protocol_->ProcessPending();
         }
 
-        if (bits & MAIN_EVENT_SEND_AUDIO) {
+        // While connecting the words wait in the queue: the server must first hear "listen"
+        if ((bits & MAIN_EVENT_SEND_AUDIO) && GetDeviceState() != kDeviceStateConnecting) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
@@ -374,9 +380,6 @@ void Application::HandleNetworkConnectedEvent() {
 void Application::HandleNetworkDisconnectedEvent() {
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
-    if (state == kDeviceStateNotifying) {
-        StopNotification();
-    }
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
@@ -642,9 +645,15 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
+            // An old channel, silent for 2 minutes, was replaced by a new one: the conversation goes on
+            if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                return;
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
-            SetDeviceState(kDeviceStateIdle);
+            if (GetDeviceState() != kDeviceStateNotifying) {  // the music goes on without the server
+                SetDeviceState(kDeviceStateIdle);
+            }
         });
     });
 
@@ -702,7 +711,7 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (listening_mode_ == kListeningModeManualStop || !music_queue_.empty()) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
 #ifdef CONFIG_IDLE_AFTER_SPEAKING
@@ -862,8 +871,9 @@ void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
+        music_queue_.clear();
         StopNotification();
-        state = kDeviceStateIdle;
+        return;
     }
 
     if (state == kDeviceStateActivating) {
@@ -917,6 +927,8 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
             SetDeviceState(kDeviceStateIdle);
             return;
         }
+        // Pressed again while waiting: it meant "are you there?", not "stop"
+        xEventGroupClearBits(event_group_, MAIN_EVENT_TOGGLE_CHAT);
     }
 
     SetListeningMode(mode);
@@ -987,6 +999,7 @@ void Application::HandleWakeWordDetectedEvent() {
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
+        music_queue_.clear();
         StopNotification();
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
@@ -1054,6 +1067,8 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
             SetDeviceState(kDeviceStateIdle);
             return;
         }
+        // K2 pressed while waiting: it meant "are you there?", not "stop"
+        xEventGroupClearBits(event_group_, MAIN_EVENT_TOGGLE_CHAT);
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
@@ -1067,8 +1082,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     SetListeningMode(GetDefaultListeningMode());
 #else
     // Set flag to play popup sound after state changes to listening
-    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
-    play_popup_on_listening_ = true;
+    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing),
+    // unless it was played when the connection started
+    play_popup_on_listening_ = !audio_service_.IsAudioProcessorRunning();
     SetListeningMode(GetDefaultListeningMode());
 #endif
 }
@@ -1103,11 +1119,18 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
+            PlayNextSong();
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
+            // Connecting takes 2 s or more: beep and listen from now, the words wait in the queue
+            while (audio_service_.PopPacketFromSendQueue())
+                ;
+            audio_service_.EnableWakeWordDetection(false);  // after K2 it is still on
+            audio_service_.EnableVoiceProcessing(true);
+            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
@@ -1124,6 +1147,9 @@ void Application::HandleStateChangedEvent() {
                     StartListeningAudio();
                 }
             } else {
+                // The microphone has been on since the connection started
+                protocol_->SendStartListening(listening_mode_);
+                xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
                 ConfigureWakeWordForListening();
                 StartFollowUpWindow();
             }
@@ -1263,7 +1289,9 @@ void Application::StartFollowUpWindow() {
     }
     if (follow_up_ms_ > 0) {
         esp_timer_stop(follow_up_timer_);
-        esp_timer_start_once(follow_up_timer_, follow_up_ms_ * 1000);
+        // Someone may be talking already: the microphone is on while the board connects
+        int wait_ms = audio_service_.IsVoiceDetected() ? 15000 : follow_up_ms_;
+        esp_timer_start_once(follow_up_timer_, wait_ms * 1000);
     }
 }
 
@@ -1302,7 +1330,9 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     if (playback_id == 0) {
         playback_id = ++notification_playback_id_;
     }
-    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    if (audio_url[0] != '/') {  // no beep before each song
+        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    }
 
     bool started = notify_player_.Start(
         std::move(audio_url), std::move(subtitles), playback_id,
@@ -1321,6 +1351,41 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         ESP_LOGE(TAG, "Failed to start notification playback");
         StopNotification();
     }
+}
+
+void Application::PlayMusic(std::deque<std::string> songs) {
+    Schedule([this, songs = std::move(songs)]() mutable { music_queue_ = std::move(songs); });
+}
+
+void Application::MakeRoomForAlarm() {
+    Schedule([this]() {
+        music_queue_.clear();
+        auto state = GetDeviceState();
+        if (state == kDeviceStateNotifying) {
+            StopNotification();
+        } else if (state == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+            audio_service_.ResetDecoder();
+            SetDeviceState(kDeviceStateIdle);
+        } else if (state == kDeviceStateConnecting || state == kDeviceStateListening) {
+            // It would listen to the alarm, and an answer on its way would end the ring
+            if (protocol_) {
+                protocol_->CloseAudioChannel();
+            }
+            SetDeviceState(kDeviceStateIdle);
+        }
+    });
+}
+
+void Application::PlayNextSong() {
+    // Not before the last words of the answer have been heard
+    if (music_queue_.empty() || GetDeviceState() != kDeviceStateIdle ||
+        !audio_service_.IsPlaybackIdle()) {
+        return;
+    }
+    std::string song = std::move(music_queue_.front());
+    music_queue_.pop_front();
+    StartNotification(std::move(song), {});
 }
 
 void Application::StopNotification() {
@@ -1408,10 +1473,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     codec->SetOutputVolume(volume / 2);
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download",
           Lang::Sounds::OGG_UPGRADE);
+    SetDeviceState(kDeviceStateUpgrading);  // from here no alarm starts
     vTaskDelay(pdMS_TO_TICKS(3000));
     codec->SetOutputVolume(volume);
-
-    SetDeviceState(kDeviceStateUpgrading);
 
     std::string message = std::string(Lang::Strings::NEW_VERSION) + version_info;
     display->SetChatMessage("system", message.c_str());
@@ -1558,7 +1622,7 @@ void Application::ResetProtocol() {
 }
 
 void Application::CheckServerWhileIdle() {
-    if (GetDeviceState() != kDeviceStateIdle) {
+    if (GetDeviceState() != kDeviceStateIdle && GetDeviceState() != kDeviceStateNotifying) {
         return;  // a conversation already sends traffic; before activation there is no network
     }
     Ota ota;  // ota_ only lives during activation
@@ -1568,11 +1632,13 @@ void Application::CheckServerWhileIdle() {
         return;
     }
     ESP_LOGI(TAG, "Server check OK");
-    if (GetDeviceState() != kDeviceStateIdle) {
-        return;  // someone started talking meanwhile: try again next time
+    if (GetDeviceState() != kDeviceStateIdle || alarm_ringing) {
+        return;  // someone started talking or an alarm is ringing: try again next time
     }
     if (ota.HasNewVersion()) {
-        UpgradeFirmware(ota.GetFirmwareUrl(), ota.GetFirmwareVersion());
+        if (!UpgradeFirmware(ota.GetFirmwareUrl(), ota.GetFirmwareVersion())) {
+            SetDeviceState(kDeviceStateIdle);  // or the board stays deaf until it is unplugged
+        }
     } else if (ota.NeedsRestart()) {
         Reboot();
     }

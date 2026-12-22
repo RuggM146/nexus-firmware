@@ -7,6 +7,10 @@
 
 #include <esp_log.h>
 
+#include <esp_ae_rate_cvt.h>
+#include <esp_audio_simple_dec.h>
+#include <esp_mp3_dec.h>
+
 #include "board.h"
 #include "http.h"
 #include "ogg_demuxer.h"
@@ -14,12 +18,12 @@
 namespace {
 constexpr int kHttpTimeoutMs = 5000;
 constexpr size_t kHttpReadBufferSize = 1024;
-constexpr uint32_t kNotifyTaskStackSize = 6144;
+constexpr uint32_t kNotifyTaskStackSize = 8192;
 constexpr UBaseType_t kNotifyTaskPriority = 2;
 const char* TAG = "NotifyPlayer";
 
 bool IsSupportedUrl(const std::string& url) {
-    return url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
+    return url[0] == '/' || url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
 }
 }  // namespace
 
@@ -171,6 +175,120 @@ void NotifyPlayer::WorkerEntry(void* arg) {
     vTaskDelete(nullptr);
 }
 
+bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
+    FILE* file = fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        ESP_LOGE(TAG, "Cannot open %s", path.c_str());
+        return false;
+    }
+    ESP_LOGI(TAG, "Playing %s", path.c_str());
+    // Jump over the tag at the start: with the album cover it can take some MB
+    uint8_t tag[10];
+    if (fread(tag, 1, sizeof(tag), file) == sizeof(tag) && memcmp(tag, "ID3", 3) == 0) {
+        fseek(file, sizeof(tag) + (tag[6] << 21 | tag[7] << 14 | tag[8] << 7 | tag[9]), SEEK_SET);
+    } else {
+        rewind(file);
+    }
+
+    static const bool registered = esp_mp3_dec_register() == ESP_AUDIO_ERR_OK;
+    esp_audio_simple_dec_cfg_t decoder_cfg = {};
+    decoder_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+    esp_audio_simple_dec_handle_t decoder = nullptr;
+    esp_ae_rate_cvt_handle_t resampler = nullptr;
+    const uint32_t output_rate = Board::GetInstance().GetAudioCodec()->output_sample_rate();
+    std::vector<uint8_t> input(4096), decoded(8192);
+    std::vector<int16_t> pcm;  // mono, at the codec's rate
+    bool playing = registered && esp_audio_simple_dec_open(&decoder_cfg, &decoder) == ESP_AUDIO_ERR_OK;
+    bool heard = false;
+
+    auto push = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            playback_drained_ = false;
+            stream_started_ = true;
+        }
+        playing = audio_service_.PushPcmToPlaybackQueue(std::move(pcm), playback_id);
+        pcm = {};
+        heard = true;
+    };
+    size_t size;
+    while (playing && !IsCancelled(playback_id) && (size = fread(input.data(), 1, input.size(), file)) > 0) {
+        esp_audio_simple_dec_raw_t raw = {};
+        raw.buffer = input.data();
+        raw.len = size;
+        while (playing && raw.len > 0) {
+            esp_audio_simple_dec_out_t out = {};
+            out.buffer = decoded.data();
+            out.len = decoded.size();
+            auto ret = esp_audio_simple_dec_process(decoder, &raw, &out);
+            if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                decoded.resize(out.needed_size);
+                continue;
+            }
+            if (ret != ESP_AUDIO_ERR_OK) {
+                break;  // damaged piece: go on with the next one
+            }
+            raw.buffer += raw.consumed;
+            raw.len -= raw.consumed;
+            esp_audio_simple_dec_info_t info = {};
+            if (out.decoded_size == 0 ||
+                esp_audio_simple_dec_get_info(decoder, &info) != ESP_AUDIO_ERR_OK) {
+                continue;
+            }
+
+            auto* samples = reinterpret_cast<int16_t*>(decoded.data());
+            uint32_t count = out.decoded_size / sizeof(int16_t);
+            if (info.channel == 2) {
+                count /= 2;
+                for (uint32_t i = 0; i < count; i++) {
+                    samples[i] = (samples[2 * i] + samples[2 * i + 1]) / 2;
+                }
+            }
+            if (info.sample_rate == output_rate) {
+                pcm.insert(pcm.end(), samples, samples + count);
+            } else {
+                // shortcut: one rate for the whole song, as in every normal MP3
+                if (resampler == nullptr) {
+                    esp_ae_rate_cvt_cfg_t cfg = {};
+                    cfg.src_rate = info.sample_rate;
+                    cfg.dest_rate = output_rate;
+                    cfg.channel = 1;
+                    cfg.bits_per_sample = 16;
+                    cfg.complexity = 2;
+                    cfg.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
+                    esp_ae_rate_cvt_open(&cfg, &resampler);
+                    if (resampler == nullptr) {
+                        ESP_LOGE(TAG, "Cannot convert from %lu Hz", (unsigned long)info.sample_rate);
+                        playing = false;
+                        break;
+                    }
+                }
+                uint32_t converted = 0;
+                esp_ae_rate_cvt_get_max_out_sample_num(resampler, count, &converted);
+                const size_t old_size = pcm.size();
+                pcm.resize(old_size + converted);
+                esp_ae_rate_cvt_process(resampler, (esp_ae_sample_t)samples, count,
+                                        (esp_ae_sample_t)(pcm.data() + old_size), &converted);
+                pcm.resize(old_size + converted);
+            }
+            if (pcm.size() >= output_rate / 10) {  // 100 ms at a time
+                push();
+            }
+        }
+    }
+    if (playing && !pcm.empty()) {
+        push();
+    }
+    if (resampler != nullptr) {
+        esp_ae_rate_cvt_close(resampler);
+    }
+    if (decoder != nullptr) {
+        esp_audio_simple_dec_close(decoder);
+    }
+    fclose(file);
+    return heard;
+}
+
 void NotifyPlayer::WorkerTask() {
     std::string audio_url;
     uint32_t playback_id = 0;
@@ -180,8 +298,9 @@ void NotifyPlayer::WorkerTask() {
         playback_id = playback_id_;
     }
 
-    bool success = false;
-    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+    const bool is_file = audio_url[0] == '/';  // a song on the memory card
+    bool success = is_file && PlayMp3(audio_url, playback_id);
+    auto http = is_file ? nullptr : Board::GetInstance().GetNetwork()->CreateHttp(0);
     if (http) {
         http->SetTimeout(kHttpTimeoutMs);
         http->SetHeader("Accept", "audio/ogg, application/ogg");

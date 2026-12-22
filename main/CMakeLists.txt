@@ -38,6 +38,7 @@ set(SOURCES "audio/audio_codec.cc"
             "system_info.cc"
             "application.cc"
             "ota.cc"
+            "fast_connect.cc"
             "boards/common/portal_settings.cc"
             "settings.cc"
             "device_state_machine.cc"
@@ -1171,6 +1172,7 @@ endif()
 # Include Esp32Camera if target is ESP32S3
 if(CONFIG_IDF_TARGET_ESP32S3)
     list(APPEND SOURCES "boards/common/esp32_camera.cc")
+    list(APPEND SOURCES "audio/wake_words/micro_wake_word.cc")
 endif()
 
 set(MAIN_PRIV_REQUIRES_EXTRA "")
@@ -1200,7 +1202,7 @@ if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
     )
 endif()
 # 九川 ESP32-S3 板载 TF 卡走 SDMMC 1-bit 模式
-if(CONFIG_BOARD_TYPE_JIUCHUAN)
+if(CONFIG_BOARD_TYPE_JIUCHUAN OR CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_AUDIO_BOARD)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA
         esp_driver_sdmmc
         sdmmc
@@ -1311,6 +1313,15 @@ add_custom_command(
         ${PROJECT_DIR}/scripts/gen_lang.py
     COMMENT "Generating ${LANG_DIR} language config"
 )
+
+if(CONFIG_IDF_TARGET_ESP32S3)
+    target_add_binary_data(${COMPONENT_LIB} "audio/wake_words/nexus.tflite" BINARY ALIGN 16)
+endif()
+
+# Quick connections (fast_connect.cc); a silent DNS server is left after 2 s instead of 7
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_tls_conn_new_sync")
+idf_component_get_property(LWIP_LIB lwip COMPONENT_LIB)
+target_compile_definitions(${LWIP_LIB} PRIVATE DNS_MAX_RETRIES=2)
 
 # Force build generation dependencies
 add_custom_target(lang_header ALL
