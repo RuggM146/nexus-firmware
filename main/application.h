@@ -98,6 +98,9 @@ public:
      */
     void ToggleChatState();
 
+    // The microphone key: off, Nexus hears nothing until it is pressed again, even after a restart
+    void ToggleMicrophone();
+
     /**
      * Start listening (event-based, thread-safe)
      * Sends MAIN_EVENT_START_LISTENING to be handled in Run()

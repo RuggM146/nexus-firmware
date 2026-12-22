@@ -102,6 +102,7 @@ void Application::Initialize() {
     // Setup the audio service
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
+    audio_service_.SetMicrophoneOff(Settings("audio", false).GetInt("mic_off", 0) != 0);
     audio_service_.Start();
     ESP_LOGI(TAG, "After board/audio init");
     SystemInfo::PrintHeapStats();
@@ -711,7 +712,8 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop || !music_queue_.empty()) {
+                        if (listening_mode_ == kListeningModeManualStop || !music_queue_.empty() ||
+                            audio_service_.IsMicrophoneOff()) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
 #ifdef CONFIG_IDLE_AFTER_SPEAKING
@@ -863,6 +865,27 @@ void Application::DismissAlert() {
 
 void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
 
+void Application::ToggleMicrophone() {
+    // At once: the main loop can be busy connecting for seconds
+    audio_service_.SetMicrophoneOff(!audio_service_.IsMicrophoneOff());
+    Schedule([this]() {
+        bool off = audio_service_.IsMicrophoneOff();
+        ESP_LOGI(TAG, "Microphone %s", off ? "off" : "on");
+        Settings("audio", true).SetInt("mic_off", off);
+        auto state = GetDeviceState();
+        if (off && (state == kDeviceStateConnecting || state == kDeviceStateListening)) {
+            if (protocol_) {
+                protocol_->CloseAudioChannel();
+            }
+            SetDeviceState(kDeviceStateIdle);
+        }
+        Board::GetInstance().GetLed()->OnStateChanged();
+        if (GetDeviceState() == kDeviceStateIdle) {  // not over an answer or the radio
+            audio_service_.PlaySound(off ? Lang::Sounds::OGG_MIC_OFF : Lang::Sounds::OGG_MIC_ON);
+        }
+    });
+}
+
 void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
@@ -895,6 +918,10 @@ void Application::HandleToggleChatEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        if (audio_service_.IsMicrophoneOff()) {
+            audio_service_.PlaySound(Lang::Sounds::OGG_MIC_OFF);
+            return;
+        }
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);

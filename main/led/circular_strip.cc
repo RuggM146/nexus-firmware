@@ -183,6 +183,12 @@ void CircularStrip::SetBrightness(uint8_t default_brightness, uint8_t low_bright
 void CircularStrip::OnStateChanged() {
     auto& app = Application::GetInstance();
     auto device_state = app.GetDeviceState();
+    if (app.GetAudioService().IsMicrophoneOff() &&
+        (device_state == kDeviceStateIdle || device_state == kDeviceStateSpeaking ||
+         device_state == kDeviceStateNotifying)) {
+        SetAllColor({16, 0, 0});  // steady red: the microphone is off
+        return;
+    }
     switch (device_state) {
         case kDeviceStateStarting: {
             StripColor low = { 0, 0, 0 };
@@ -205,7 +211,8 @@ void CircularStrip::OnStateChanged() {
         }
         case kDeviceStateListening:
         case kDeviceStateAudioTesting: {
-            StripColor color = { default_brightness_, low_brightness_, low_brightness_ };
+            // Light blue: red means that the microphone is off
+            StripColor color = { low_brightness_, static_cast<uint8_t>(default_brightness_ / 2), default_brightness_ };
             SetAllColor(color);
             break;
         }

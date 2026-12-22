@@ -85,7 +85,7 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
-            app.ToggleChatState();
+            app.ToggleMicrophone();
         });
     }
 
