@@ -19,6 +19,10 @@
 #include "i2c_device.h"
 #include <driver/i2c_master.h>
 #include <esp_timer.h>
+#include <esp_adc/adc_cali_scheme.h>
+#include <esp_adc/adc_oneshot.h>
+#include <esp_sleep.h>
+#include <esp_wifi.h>
 #include "esp_io_expander_tca95xx_16bit.h"
 #include "led/circular_strip.h"
 
@@ -151,6 +155,102 @@ private:
                 Application::GetInstance().CheckServerWhileIdle();
             }
         }, "server_check", 4096 * 2, nullptr, 1, nullptr);
+    }
+
+    // The chip cannot measure the battery: its pin (GPIO1) goes to the camera Nexus does not have.
+    // But when the battery is nearly flat the regulator can no longer make 3.3 V, and the chip's own
+    // supply follows the battery down. The ADC has a reference of its own, so GPIO1 shows it: with
+    // the pull-up alone it sits at the supply (the ADC tops out at 3.1 V), with both pulls at a bit
+    // less than half of it, which also shows the first drop.
+    // shortcut: sees only the last few percent, move R53 to its other pads to read the real charge.
+    static constexpr int kHalfLow = 1395;     // about 3.2 V; this board reads 1440 at 3.3 V
+    static constexpr int kHalfBack = 1415;    // the charger is back
+    static constexpr int kSupplyEmpty = 3050;  // under 3 V the battery is damaged
+
+    static int ReadSupplyPin(gpio_pull_mode_t pulls) {
+        static adc_oneshot_unit_handle_t adc = nullptr;
+        static adc_cali_handle_t cali = nullptr;
+        if (adc == nullptr) {
+            adc_oneshot_unit_init_cfg_t unit = {.unit_id = ADC_UNIT_1};
+            ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit, &adc));
+            adc_oneshot_chan_cfg_t channel = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_12};
+            ESP_ERROR_CHECK(adc_oneshot_config_channel(adc, ADC_CHANNEL_0, &channel));
+            adc_cali_curve_fitting_config_t scheme = {.unit_id = ADC_UNIT_1, .chan = ADC_CHANNEL_0,
+                .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_12};
+            ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&scheme, &cali));
+        }
+        gpio_set_pull_mode(GPIO_NUM_1, pulls);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        int sum = 0, count = 0, raw, millivolts = 0;
+        for (int i = 0; i < 256; i++) {
+            if (adc_oneshot_read(adc, ADC_CHANNEL_0, &raw) == ESP_OK) {
+                sum += raw;
+                count++;
+            }
+        }
+        if (count == 0 || adc_cali_raw_to_voltage(cali, sum / count, &millivolts) != ESP_OK) {
+            return 9999;  // unknown: never a reason to sleep
+        }
+        return millivolts;
+    }
+
+    static void SleepUntilCharged() {
+        esp_sleep_enable_timer_wakeup(5 * 60 * 1000000LL);  // no pin tells that the charger is back
+        esp_deep_sleep_start();
+    }
+
+    // Asleep the board still draws a little: only its ON/OFF switch cuts the battery off
+    void SwitchOff() {
+        auto& app = Application::GetInstance();
+        app.alarm_ringing = false;
+        app.MakeRoomForAlarm();
+        vTaskDelay(pdMS_TO_TICKS(200));  // the change of state repaints the LEDs and empties the sounds
+        auto led = static_cast<CircularStrip*>(GetLed());
+        led->Blink({64, 0, 0}, 300);
+        app.PlaySound(Lang::Sounds::OGG_BATTERY_EMPTY);
+        vTaskDelay(pdMS_TO_TICKS(3000));  // PlaySound returns about 2 s before the end
+        if (ReadSupplyPin(GPIO_PULLUP_PULLDOWN) >= kHalfBack) {  // put on charge meanwhile
+            led->OnStateChanged();
+            return;
+        }
+        ESP_LOGW(TAG, "Battery empty: going to sleep");
+        led->SetAllColor({0, 0, 0});
+        esp_io_expander_set_level(io_expander, IO_EXPANDER_PIN_NUM_8, 0);  // speaker amplifier
+        GetAudioCodec()->EnableInput(false);
+        GetAudioCodec()->EnableOutput(false);
+        esp_wifi_stop();
+        vTaskDelay(pdMS_TO_TICKS(100));
+        SleepUntilCharged();
+    }
+
+    void InitializeBatteryGuard() {
+        xTaskCreate([](void* arg) {
+            auto* board = static_cast<CustomBoard*>(arg);
+            auto& app = Application::GetInstance();
+            int low = 0, empty = 0;  // readings in a row: one dip under a loud word does not count
+            int64_t say_after = 0;
+            while (true) {
+                vTaskDelay(pdMS_TO_TICKS(10000));
+                low = ReadSupplyPin(GPIO_PULLUP_PULLDOWN) < kHalfLow ? low + 1 : 0;
+                empty = ReadSupplyPin(GPIO_PULLUP_ONLY) < kSupplyEmpty ? empty + 1 : 0;
+                if (app.GetDeviceState() == kDeviceStateUpgrading) {
+                    continue;
+                }
+                if (empty >= 3) {
+                    board->SwitchOff();
+                    empty = 0;
+                } else if (low >= 3 && esp_timer_get_time() >= say_after && !app.alarm_ringing &&
+                           app.GetDeviceState() == kDeviceStateIdle) {
+                    ESP_LOGW(TAG, "Battery low");
+                    say_after = esp_timer_get_time() + 10 * 60 * 1000000LL;
+                    auto led = static_cast<CircularStrip*>(board->GetLed());
+                    led->Blink({64, 0, 0}, 300);
+                    app.PlaySound(Lang::Sounds::OGG_BATTERY_LOW);
+                    vTaskDelay(pdMS_TO_TICKS(3000));
+                    led->OnStateChanged();
+                }
+            }
+        }, "battery", 4096, this, 2, nullptr);
     }
 
     static std::string FormatTime(int64_t when) {
@@ -304,6 +404,11 @@ private:
 public:
     CustomBoard() :
         boot_button_(BOOT_BUTTON_GPIO) {
+        // Asleep on a flat battery: stay so until the charger is back
+        if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER &&
+            ReadSupplyPin(GPIO_PULLUP_PULLDOWN) < kHalfBack) {
+            SleepUntilCharged();
+        }
         InitializeI2c();
         InitializeTca9555();
         ApplySdSettings();  // before the Wi-Fi starts and the codec reads its volume
@@ -311,6 +416,7 @@ public:
         InitializeExpanderButtons();  // last: the callbacks use the display and codec
         InitializeServerKeepAwake();
         InitializeAlarms();
+        InitializeBatteryGuard();
         AddSdMusicTools();
     }
 
