@@ -7,13 +7,14 @@
 #include <esp_log.h>
 
 #include "alarm_rules.h"
-#include "settings.h"
 
 #define TAG "RtcClock"
 
 static constexpr uint8_t kAddress = 0x51;
 static constexpr uint8_t kControl1 = 0x00;
-static constexpr uint8_t kSeconds = 0x04;  // then minutes, hours, day, weekday, month, year: all BCD
+// A free byte of the chip, here the offset in hours, then seconds, minutes, hours, day, weekday, month,
+// year in BCD: the time and its offset are written together, no power cut can separate them
+static constexpr uint8_t kOffset = 0x03;
 
 // I2cDevice restarts the board at the first error: an alarm clock must not
 static i2c_master_dev_handle_t chip_ = nullptr;
@@ -32,13 +33,15 @@ const char* ClockSource() {
     return source_;
 }
 
-static bool ReadRtc(time_t& now) {
-    uint8_t b[7];
-    // All seven in one go: the chip stops counting meanwhile, or the date could change halfway
-    if (i2c_master_transmit_receive(chip_, &kSeconds, 1, b, sizeof(b), 100) != ESP_OK) {
+static bool ReadRtc(time_t& now, int& offset) {
+    uint8_t bytes[8];
+    // All in one go: the chip stops counting meanwhile, or the date could change halfway
+    if (i2c_master_transmit_receive(chip_, &kOffset, 1, bytes, sizeof(bytes), 100) != ESP_OK) {
         ESP_LOGW(TAG, "The clock chip does not answer");
         return false;
     }
+    offset = bytes[0] == 1 || bytes[0] == 2 ? bytes[0] * 60 : 0;
+    const uint8_t* b = bytes + 1;
     if (b[0] & 0x80) {
         ESP_LOGI(TAG, "The clock chip lost the time (no battery)");
         return false;
@@ -69,7 +72,9 @@ void StartRtc(i2c_master_bus_handle_t bus) {
         chip_ = nullptr;
     }
     time_t now;
-    if (chip_ != nullptr && ReadRtc(now)) {
+    int offset;
+    if (chip_ != nullptr && ReadRtc(now, offset)) {
+        offset_ = offset;
         struct timeval tv = {.tv_sec = now, .tv_usec = 0};
         settimeofday(&tv, nullptr);
         ESP_LOGI(TAG, "Clock set from the chip");
@@ -77,35 +82,28 @@ void StartRtc(i2c_master_bus_handle_t bus) {
     if (ClockIsSet()) {  // a restart keeps the time also without the chip
         source_ = "rtc";
     }
-    offset_ = Settings("clock", false).GetInt("offset");
 }
 
-static bool WriteRtc(time_t now) {
+static void WriteRtc(time_t now, int offset) {
     struct tm tm;
     gmtime_r(&now, &tm);
     uint8_t control[] = {kControl1, 0};  // running, 24 hours
     // Writing the seconds also clears the mark of the lost time
-    uint8_t date[] = {kSeconds, ToBcd(tm.tm_sec), ToBcd(tm.tm_min), ToBcd(tm.tm_hour),
-                      ToBcd(tm.tm_mday), (uint8_t)tm.tm_wday, ToBcd(tm.tm_mon + 1),
-                      ToBcd(tm.tm_year % 100)};
+    uint8_t date[] = {kOffset, (uint8_t)(offset / 60), ToBcd(tm.tm_sec), ToBcd(tm.tm_min),
+                      ToBcd(tm.tm_hour), ToBcd(tm.tm_mday), (uint8_t)tm.tm_wday,
+                      ToBcd(tm.tm_mon + 1), ToBcd(tm.tm_year % 100)};
     if (i2c_master_transmit(chip_, control, sizeof(control), 100) != ESP_OK ||
         i2c_master_transmit(chip_, date, sizeof(date), 100) != ESP_OK) {
         ESP_LOGW(TAG, "The clock chip did not take the time");
-        return false;
     }
-    return true;
 }
 
 // With mutex_ held
 static void Set(const timeval& time, int offset) {
     settimeofday(&time, nullptr);
     offset_ = offset;
-    if (chip_ != nullptr && !WriteRtc(time.tv_sec)) {
-        return;  // the next start finds the old time in the chip: with it goes the old offset
-    }
-    Settings settings("clock", true);
-    if (settings.GetInt("offset") != offset) {
-        settings.SetInt("offset", offset);
+    if (chip_ != nullptr) {
+        WriteRtc(time.tv_sec, offset);
     }
 }
 

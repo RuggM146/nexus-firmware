@@ -314,12 +314,11 @@ static void AlarmTask(void*) {
             if (!alarm.on) {
                 continue;
             }
-            bool once = alarm.days == 0;
-            changed |= once && alarm.at <= now;  // to be switched off, or worked out
-            const int64_t when = once ? alarm.at : LastRing(alarm.hour, alarm.minute, alarm.days, now);
-            // In the hour that comes twice a repeated alarm rings the first time; one that is still to
-            // ring once may have been set in the second
-            if (RingsNow(ToUtc(when, once || offset == 0 ? offset : 120), done, utc)) {
+            const bool once = alarm.days == 0;
+            const bool rings = once ? OnceRings(alarm.at, done, utc, offset)
+                                    : RepeatedRings(alarm.hour, alarm.minute, alarm.days, done, utc, offset);
+            changed |= once && (rings || alarm.at <= now);  // to be switched off, or worked out
+            if (rings) {
                 ESP_LOGI(TAG, "Alarm %d", alarm.id);
                 ring = true;
                 ask |= alarm.morning;
@@ -327,13 +326,13 @@ static void AlarmTask(void*) {
                 sound = alarm.sound;
             }
         }
-        done = utc;
         if (changed) {
-            ChangeDoc([now](BoardDoc& doc) -> std::string {
+            ChangeDoc([=](BoardDoc& doc) -> std::string {
                 for (auto& alarm : doc.alarms) {
                     if (alarm.on && alarm.days == 0 && alarm.at == 0) {
                         alarm.at = NextRing(alarm.hour, alarm.minute, 0, now);
-                    } else if (alarm.on && alarm.days == 0 && alarm.at <= now) {
+                    } else if (alarm.on && alarm.days == 0 &&
+                               (alarm.at <= now || OnceRings(alarm.at, done, utc, offset))) {
                         alarm.on = false;
                         alarm.at = 0;
                     }
@@ -341,6 +340,7 @@ static void AlarmTask(void*) {
                 return "";
             }, "");
         }
+        done = std::max(done, utc);  // the server may have set the clock back by a few seconds
         if (repeated) {
             Settings("alarms", true).SetInt("rung", utc);
         }

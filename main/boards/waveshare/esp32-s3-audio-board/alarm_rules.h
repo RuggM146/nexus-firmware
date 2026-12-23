@@ -87,6 +87,18 @@ inline int64_t ToUtc(int64_t local, int offset) {
     return local - local % 3600 - 3600;
 }
 
+// Whether a repeated alarm rings now. In October it rings the first time its hour comes, or just after
+// the change if that found it still waiting: the board was off, or busy with another alarm.
+inline bool RepeatedRings(int hour, int minute, int days, int64_t done, int64_t utc, int offset) {
+    const int first_hour = offset == 0 ? 0 : 120;  // in winter this looks an hour ahead: no harm, it is not yet due
+    return RingsNow(ToUtc(LastRing(hour, minute, days, utc + first_hour * 60), first_hour), done, utc);
+}
+
+// The same for one that rings once, at the local time `at`: that may also be meant in the second hour
+inline bool OnceRings(int64_t at, int64_t done, int64_t utc, int offset) {
+    return RingsNow(ToUtc(at, offset), done, utc) || (offset == 60 && RingsNow(ToUtc(at, 120), done, utc));
+}
+
 static constexpr const char* kDayNames[] = {"lunedi", "martedi", "mercoledi", "giovedi",
                                             "venerdi", "sabato", "domenica"};
 

@@ -194,14 +194,16 @@ static void TestSummerTime() {
 }
 
 // The alarm task over a night, second by second: when an alarm rings (UTC), 0 = never, -1 = more than once.
-// The board is off from `off` to `on`; set in the night, an alarm that rings once has its time from `set`.
-static int64_t Rings(int64_t from, int hour, int minute, bool once, int64_t off = 0, int64_t on = 0, int64_t set = 0) {
+// The board is off from `off` to `on`, or `busy` with another alarm; set in the night, an alarm that rings
+// once has its time from `set`.
+static int64_t Rings(int64_t from, int hour, int minute, bool once, int64_t off = 0, int64_t on = 0, int64_t set = 0,
+                     bool busy = false) {
     int offset = ItalyOffset(from);
     int64_t now = from + offset * 60, done = 0, saved = 0, rang = 0, at = 0;
     bool first = true;
     for (int64_t utc = from; utc < from + 9 * 3600; utc++, now++) {
         if (utc >= off && utc < on) {
-            first = true;
+            first = !busy;
             continue;
         }
         MoveClock(now, offset);
@@ -213,12 +215,13 @@ static int64_t Rings(int64_t from, int hour, int minute, bool once, int64_t off 
         if (once && at == 0 && utc >= set) {
             at = NextRing(hour, minute, 0, now);
         }
-        const int64_t when = once ? at : LastRing(hour, minute, 127, now);
-        if (when > 0 && RingsNow(ToUtc(when, once ? offset : 120), done, utc)) {
+        const bool rings = once ? at > 0 && OnceRings(at, done, utc, offset)
+                                : RepeatedRings(hour, minute, 127, done, utc, offset);
+        if (rings) {
             rang = rang == 0 ? utc : -1;
             saved = utc;
         }
-        if (once && at > 0 && at <= now) {
+        if (once && at > 0 && (rings || at <= now)) {
             at = -1;  // off
         }
         done = utc;
@@ -248,6 +251,10 @@ static void TestAlarmsOfTheChange() {
             // also if the board restarts in the second
             assert(Rings(autumn_evening, 2, minute, once, autumn, autumn + 60) == autumn - 3600 + minute * 60);
         }
+        // Still waiting when the clock goes back: another alarm rings from 02:58 to 03:00, or the board is off
+        assert(Rings(autumn_evening, 2, 59, once, autumn - 120, autumn, 0, true) == autumn);
+        assert(Rings(autumn_evening, 2, 58, once, autumn - 130, autumn + 10) == autumn + 10);
+        assert(Rings(autumn_evening, 3, 1, once, autumn - 120, autumn, 0, true) == autumn + 3660);
         assert(Rings(autumn_evening, 1, 59, once) == autumn - 3660);
         assert(Rings(autumn_evening, 3, 0, once) == autumn + 3600);
         assert(Rings(autumn_evening, 7, 0, once) == Utc(2027, 10, 31, 6));
