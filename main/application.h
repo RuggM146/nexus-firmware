@@ -162,6 +162,8 @@ public:
     static inline std::atomic<bool> alarm_ringing = false;
     // After this alarm comes the question below, also when the wake word stopped it
     static inline std::atomic<bool> alarm_asks = false;
+    // The user's choice: "Nexus" is also listened for while it speaks or plays music
+    static inline std::atomic<bool> interrupt = true;
     enum class AskResult { kAsked, kNoServer, kBusy };
     // Calls the server, asks `question` (a sound) and listens to the answer. It waits: never
     // from the main task.
@@ -219,6 +221,8 @@ private:
     bool startup_completed_ = false;
     bool pending_startup_wake_word_hint_ = false;
     std::atomic<bool> aborted_ = false;
+    int64_t name_until_ = 0;  // until then the "Nexus" that is heard is its own, INT64_MAX = no end yet
+    void SaysItsName(bool says);
     std::atomic<bool> thinking_ = false;  // only while listening or speaking
     void SetThinking(bool thinking);
     std::atomic<bool> server_failed_ = false;  // told to the user as soon as the board is idle
@@ -249,6 +253,7 @@ private:
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
+    void EnableWakeWordOverItself();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles, size_t song_start = 0);

@@ -15,6 +15,7 @@
 
 static constexpr size_t kArenaSize = 64 * 1024;
 static constexpr size_t kVariablesArenaSize = 1024;
+static constexpr uint8_t kCutoffOverItself = 230;  // 90%
 
 bool MicroWakeWord::Initialize(const uint8_t* model_data, size_t window) {
     // The settings every microWakeWord model is trained with
@@ -133,9 +134,16 @@ bool MicroWakeWord::Feed(const int16_t* data, size_t samples) {
         next_ = (next_ + 1) % recent_.size();
         probability_ = std::accumulate(recent_.begin(), recent_.end(), 0) / recent_.size();
         peak_ = std::max(peak_, probability_);
-        // Over an alarm the word is harder to hear, and a mistake only stops the alarm
-        if (settling_ == 0 && probability_ >= (Application::alarm_ringing ? 128 : cutoff_)) {
+        // Over an alarm the word is harder to hear, and a mistake only stops the alarm. Over the
+        // board's own voice or music a mistake cuts them off.
+        const auto state = Application::GetInstance().GetDeviceState();
+        const bool over_itself = state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
+        const uint8_t cutoff = Application::alarm_ringing ? 128
+                               : over_itself ? std::max(cutoff_, kCutoffOverItself) : cutoff_;
+        if (settling_ == 0 && probability_ >= cutoff) {
             said = true;
+            ESP_LOGI(TAG, "Heard%s at %d%%, from %d%%", over_itself ? " over its own sound" : "",
+                     probability_ * 100 / 255, cutoff * 100 / 255);
             Reset();
         }
         if (probability_ < 13 && peak_ > 0) {  // the sound is over: note what came near the word

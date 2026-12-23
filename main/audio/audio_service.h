@@ -134,6 +134,7 @@ public:
         return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING;
     }
     bool IsAfeWakeWord();
+    bool HasTrainedWakeWord();
 
     void EnableWakeWordDetection(bool enable);
     void ReleaseWakeWordResources();

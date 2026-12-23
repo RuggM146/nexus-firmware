@@ -906,6 +906,10 @@ bool AudioService::IsAfeWakeWord() {
     return audio_engine_initialized_ && audio_engine_->IsAfeWakeWord();
 }
 
+bool AudioService::HasTrainedWakeWord() {
+    return audio_engine_initialized_ && audio_engine_->HasTrainedWakeWord();
+}
+
 bool AudioService::InitializeAudioEngine() {
     if (!audio_engine_) {
         return false;

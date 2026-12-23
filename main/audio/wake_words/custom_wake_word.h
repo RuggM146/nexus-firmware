@@ -39,6 +39,11 @@ public:
     bool GetWakeWordOpus(std::vector<uint8_t>& opus);
     const std::string& GetLastDetectedWakeWord() const { return last_detected_wake_word_; }
     std::vector<std::string> GetWakeWords() const override;
+#if CONFIG_IDF_TARGET_ESP32S3
+    bool IsTrained() const { return trained_ != nullptr; }
+#else
+    bool IsTrained() const { return false; }
+#endif
 
 private:
     struct Command {

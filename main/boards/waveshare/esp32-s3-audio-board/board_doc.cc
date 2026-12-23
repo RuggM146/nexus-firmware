@@ -9,6 +9,7 @@
 #include <esp_partition.h>
 #include <esp_rom_crc.h>
 
+#include "application.h"
 #include "cjson_utils.h"
 #include "mcp_server.h"
 #include "sd_card.h"
@@ -245,6 +246,7 @@ void LoadDoc() {
         doc.alarms[i].at = cJSON_IsNumber(at) ? (int64_t)at->valuedouble : 0;
     }
     doc_ = std::move(doc);
+    Application::interrupt = doc_.settings.interrupt;
     ESP_LOGI(TAG, "Revision %u: %u alarms, %u memories", (unsigned)Store().sequence(),
              (unsigned)doc_.alarms.size(), (unsigned)doc_.memory.size());
 }
@@ -289,6 +291,7 @@ Result ChangeDoc(const std::function<std::string(BoardDoc&)>& change, const std:
         return {false, "Non sono riuscito a salvare: riprova."};
     }
     doc_ = std::move(doc);
+    Application::interrupt = doc_.settings.interrupt;
     card_copy_due_ = true;
     ESP_LOGI(TAG, "Saved revision %u, %u bytes", (unsigned)Store().sequence(), (unsigned)json.size());
     return {true, done};

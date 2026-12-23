@@ -35,6 +35,7 @@ public:
     bool HasWakeWord() const override;
     bool IsWakeWordDetectionEnabled() const override;
     bool IsVoiceProcessingEnabled() const override;
+    bool HasTrainedWakeWord() const override;
     bool IsAfeWakeWord() const override { return HasWakeWord(); }
     std::vector<std::string> GetWakeWords() const override;
     std::string GetWakeWordModelName() const override;

@@ -26,6 +26,8 @@ public:
     virtual bool IsWakeWordDetectionEnabled() const = 0;
     virtual bool IsVoiceProcessingEnabled() const = 0;
     virtual bool IsAfeWakeWord() const = 0;
+    // The word has a model of its own, good enough to be listened for over the board's own voice
+    virtual bool HasTrainedWakeWord() const { return false; }
     virtual std::vector<std::string> GetWakeWords() const = 0;
     virtual std::string GetWakeWordModelName() const = 0;
     virtual size_t GetFeedSize() const = 0;

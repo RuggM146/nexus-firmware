@@ -318,6 +318,10 @@ void AfeAudioEngine::EnableDeviceAec(bool enable) {
 
 bool AfeAudioEngine::HasWakeWord() const { return wake_detector_ != WakeDetector::kNone; }
 
+bool AfeAudioEngine::HasTrainedWakeWord() const {
+    return custom_wake_word_ && custom_wake_word_->IsTrained();
+}
+
 std::vector<std::string> AfeAudioEngine::GetWakeWords() const {
     return custom_wake_word_ ? custom_wake_word_->GetWakeWords() : wake_words_;
 }

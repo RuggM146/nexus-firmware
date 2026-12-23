@@ -793,6 +793,7 @@ void Application::InitializeProtocol() {
                               glyphs = std::move(glyphs), bpp]() {
                         auto end = message.find_last_not_of(" \t\r\n\"'\u00bb)");
                         last_reply_is_question_ = end != std::string::npos && message[end] == '?';
+                        SaysItsName(strcasestr(message.c_str(), "exus") != nullptr);
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -1096,6 +1097,16 @@ void Application::HandleStopListeningEvent() {
     }
 }
 
+// The model hears the word in Nexus' own voice too, and in "Lexus" and "plexus". The text comes about
+// half a second before the sound.
+void Application::SaysItsName(bool says) {
+    if (says) {
+        name_until_ = INT64_MAX;
+    } else if (name_until_ == INT64_MAX) {
+        name_until_ = esp_timer_get_time() + 1500000;
+    }
+}
+
 void Application::HandleWakeWordDetectedEvent() {
     if (alarm_ringing) {
         bool question_next = alarm_asks;
@@ -1114,6 +1125,16 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 
     auto state = GetDeviceState();
+    if (esp_timer_get_time() < name_until_) {
+        ESP_LOGI(TAG, "It was Nexus itself");
+        if (state == kDeviceStateSpeaking) {
+            EnableWakeWordOverItself();
+        } else if (state == kDeviceStateIdle) {
+            audio_service_.EnableWakeWordDetection(true);
+        }
+        return;
+    }
+
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
@@ -1125,16 +1146,18 @@ void Application::HandleWakeWordDetectedEvent() {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
+        audio_service_.ResetDecoder();  // the rest of the answer
         // Clear send queue to avoid sending residues to server
         while (audio_service_.PopPacketFromSendQueue())
             ;
 
-        if (state == kDeviceStateListening) {
+        if (state == kDeviceStateListening && !pending_listening_start_) {  // just after the answer
             protocol_->SendStartListening(GetDefaultListeningMode());
-            audio_service_.ResetDecoder();
+            follow_up_ms_ = 0;
+            StartFollowUpWindow();
+            Board::GetInstance().GetLed()->OnActivated();
             audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
-            // Re-enable wake word detection as it was stopped by the detection itself
-            audio_service_.EnableWakeWordDetection(true);
+            ConfigureWakeWordForListening();
         } else {
             // Play popup sound and start listening again
             play_popup_on_listening_ = true;
@@ -1220,6 +1243,7 @@ void Application::HandleStateChangedEvent() {
     }
     if (new_state != kDeviceStateSpeaking) {
         radio_on_ = false;
+        SaysItsName(false);
     }
 
     auto& board = Board::GetInstance();
@@ -1288,16 +1312,14 @@ void Application::HandleStateChangedEvent() {
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode, and only with echo
-                // cancelling: without it the board heard its own voice as "Nexus" and cut itself off
-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord() && aec_mode_ != kAecOff);
+                EnableWakeWordOverItself();
             }
             audio_service_.ResetDecoder();
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
             audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord() && aec_mode_ != kAecOff);
+            EnableWakeWordOverItself();
             break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);
@@ -1423,6 +1445,11 @@ void Application::StartFollowUpWindow() {
         int wait_ms = audio_service_.IsVoiceDetected() ? 15000 : follow_up_ms_;
         esp_timer_start_once(follow_up_timer_, wait_ms * 1000);
     }
+}
+
+// Only with the trained model: the general one heard "Nexus" in the board's own voice all the time
+void Application::EnableWakeWordOverItself() {
+    audio_service_.EnableWakeWordDetection(interrupt && audio_service_.HasTrainedWakeWord());
 }
 
 // The server has heard the user: the window to talk is over, CheckServerIsAlive watches from here
