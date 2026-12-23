@@ -1120,7 +1120,7 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     if (esp_timer_get_time() < name_until_) {
         ESP_LOGI(TAG, "It was Nexus itself");
-        if (state == kDeviceStateSpeaking) {
+        if (state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
             EnableWakeWordOverItself();
         } else if (state == kDeviceStateIdle) {
             audio_service_.EnableWakeWordDetection(true);
