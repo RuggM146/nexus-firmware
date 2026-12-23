@@ -8,6 +8,10 @@ public:
     virtual void OnStateChanged() = 0;
     // Something the user asked for could not be done
     virtual void BlinkError() {}
+    // The wake word or the key has been heard: Nexus listens from now
+    virtual void OnActivated() {}
+    // The two colours of the character, 0xRRGGBB: while it listens or thinks, and while it speaks
+    virtual void SetColors(int color, int speak_color) {}
 };
 
 

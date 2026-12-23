@@ -72,6 +72,10 @@ public:
 
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
+    // The user has finished talking and the answer has not begun
+    bool IsThinking() const { return thinking_; }
+    // The two colours of the character, {"color":[r,g,b],"speak_color":[r,g,b]}; anything else is ignored
+    void SetCharacterColors(const cJSON* json);
     
     /**
      * Request state transition
@@ -185,6 +189,7 @@ private:
     esp_timer_handle_t follow_up_timer_ = nullptr;
     int follow_up_ms_ = 0;  // after a reply: listening window for an answer, 0 = none
     void StartFollowUpWindow();
+    void ReplyIsComing();
     std::mutex music_mutex_;  // for the three below
     Playlist music_{esp_random};
     bool music_paused_ = false;  // by the user, or by what interrupted it: until kResume, kNext or kPrevious
@@ -214,6 +219,8 @@ private:
     bool startup_completed_ = false;
     bool pending_startup_wake_word_hint_ = false;
     std::atomic<bool> aborted_ = false;
+    std::atomic<bool> thinking_ = false;  // only while listening or speaking
+    void SetThinking(bool thinking);
     std::atomic<bool> server_failed_ = false;  // told to the user as soon as the board is idle
     std::atomic<bool> retry_version_check_ = false;
     bool asking_ = false;  // connecting for AskAfterAlarm: the microphone waits for the question

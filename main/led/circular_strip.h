@@ -25,6 +25,8 @@ public:
 
     void OnStateChanged() override;
     void BlinkError() override;
+    void OnActivated() override;
+    void SetColors(int color, int speak_color) override;
     void SetBrightness(uint8_t default_brightness, uint8_t low_brightness);
     // Percent of every colour shown from now on, 0 = dark: for the night
     void SetIntensity(int percent);
@@ -57,12 +59,18 @@ private:
     int        scroll_offset_   = 0;
 
     std::atomic<int> intensity_ = 100;
+    std::atomic<int> color_, speak_color_;  // 0xRRGGBB
+    std::atomic<int64_t> activated_until_ = 0;
+    int breathe_step_ = 0;
 
     // Every pixel passes here
     void SetPixel(int index, StripColor color);
     void StartStripTask(int interval_ms, std::function<void()> cb);
     void Rainbow(StripColor low, StripColor high, int interval_ms);
     void FadeOut(int interval_ms);
+    void ShowColors();
+    void Listen();
+    void Think();
 };
 
 #endif // _CIRCULAR_STRIP_H_

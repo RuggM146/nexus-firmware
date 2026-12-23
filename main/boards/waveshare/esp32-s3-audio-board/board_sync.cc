@@ -247,6 +247,7 @@ static void SyncTask(void*) {
             sent_rev = rev;
         }
         doc_due = cJSON_IsTrue(cJSON_GetObjectItem(root.get(), "need_doc"));
+        app.SetCharacterColors(root.get());
         const cJSON* command;
         cJSON_ArrayForEach (command, cJSON_GetObjectItem(root.get(), "commands")) {
             RunCommand(command);

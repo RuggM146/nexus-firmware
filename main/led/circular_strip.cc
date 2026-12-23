@@ -1,5 +1,6 @@
 #include "circular_strip.h"
 #include "application.h"
+#include "settings.h"
 #include <esp_log.h>
 #include <algorithm>
 
@@ -7,11 +8,26 @@
 
 #define BLINK_INFINITE -1
 
+static constexpr int64_t kActivationUs = 400000;
+
+// A colour of the character as the ring shows it: at full strength it would dazzle on a desk
+static StripColor Shade(int rgb, int percent) {
+    auto part = [=](int shift) { return static_cast<uint8_t>((rgb >> shift & 255) * percent / 400); };
+    return {part(16), part(8), part(0)};
+}
+
+// The same colour, a quarter of the way to white
+static int Lighter(int rgb) { return rgb - (rgb >> 2 & 0x3F3F3F) + 0x3F3F3F; }
+
+
 CircularStrip::CircularStrip(gpio_num_t gpio, uint16_t max_leds) : max_leds_(max_leds) {
     // If the gpio is not connected, you should use NoLed class
     assert(gpio != GPIO_NUM_NC);
 
     colors_.resize(max_leds_);
+    Settings settings("nexus", false);  // those of the last character, for when there is no server
+    color_ = settings.GetInt("color", 0x005AFF);
+    speak_color_ = settings.GetInt("speak_color", 0x00C882);
 
     led_strip_config_t strip_config = {};
     strip_config.strip_gpio_num = gpio;
@@ -175,7 +191,6 @@ void CircularStrip::Scroll(StripColor low, StripColor high, int length, int inte
     for (int i = 0; i < max_leds_; i++) {
         colors_[i] = low;
     }
-    scroll_offset_ = 0;
     StartStripTask(interval_ms, [this, low, high, length]() {
         int offset = scroll_offset_;
         for (int i = 0; i < max_leds_; i++) {
@@ -191,6 +206,58 @@ void CircularStrip::Scroll(StripColor low, StripColor high, int length, int inte
         led_strip_refresh(led_strip_);
         scroll_offset_ = (offset + 1) % max_leds_;
     });
+}
+
+void CircularStrip::ShowColors() {
+    for (int i = 0; i < max_leds_; i++) {
+        SetPixel(i, colors_[i]);
+    }
+    led_strip_refresh(led_strip_);
+}
+
+// The lighter colour for a moment, then the ring breathes. This and the next one go on from where
+// they were when they are started again: the state is painted more often than it changes.
+void CircularStrip::Listen() {
+    StartStripTask(40, [this]() {
+        bool activated = esp_timer_get_time() < activated_until_;
+        breathe_step_ = activated ? 0 : (breathe_step_ + 1) % 50;
+        std::fill(colors_.begin(), colors_.end(),
+                  activated ? Shade(Lighter(color_), 100) : Shade(color_, 25 + 3 * std::abs(25 - breathe_step_)));
+        ShowColors();
+    });
+}
+
+// Turns fast, with a tail
+void CircularStrip::Think() {
+    StartStripTask(70, [this]() {
+        scroll_offset_ = (scroll_offset_ + 1) % max_leds_;
+        std::fill(colors_.begin(), colors_.end(), StripColor{});
+        int led = scroll_offset_ + max_leds_;
+        for (int percent : {100, 40, 10}) {
+            colors_[led-- % max_leds_] = Shade(color_, percent);
+        }
+        ShowColors();
+    });
+}
+
+void CircularStrip::OnActivated() {
+    activated_until_ = esp_timer_get_time() + kActivationUs;
+    OnStateChanged();
+}
+
+void CircularStrip::SetColors(int color, int speak_color) {
+    if (color == color_ && speak_color == speak_color_) {
+        return;
+    }
+    color_ = color;
+    speak_color_ = speak_color;
+    Settings settings("nexus", true);
+    settings.SetInt("color", color);
+    settings.SetInt("speak_color", speak_color);
+    // Idle, the ring is dark or shows something else, like an alarm
+    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        OnStateChanged();
+    }
 }
 
 void CircularStrip::StartStripTask(int interval_ms, std::function<void()> cb) {
@@ -235,24 +302,18 @@ void CircularStrip::OnStateChanged() {
         case kDeviceStateIdle:
             FadeOut(50);
             break;
-        case kDeviceStateConnecting: {
-            StripColor color = { low_brightness_, low_brightness_, default_brightness_ };
-            SetAllColor(color);
+        case kDeviceStateConnecting:
+            activated_until_ = esp_timer_get_time() + kActivationUs;  // seen even if it connects at once
+            SetAllColor(Shade(Lighter(color_), 100));
             break;
-        }
         case kDeviceStateListening:
-        case kDeviceStateAudioTesting: {
-            // Light blue: red means that the microphone is off
-            StripColor color = { low_brightness_, static_cast<uint8_t>(default_brightness_ / 2), default_brightness_ };
-            SetAllColor(color);
+        case kDeviceStateAudioTesting:
+            app.IsThinking() ? Think() : Listen();
             break;
-        }
         case kDeviceStateSpeaking:
-        case kDeviceStateNotifying: {
-            StripColor color = { low_brightness_, default_brightness_, low_brightness_ };
-            SetAllColor(color);
+        case kDeviceStateNotifying:
+            app.IsThinking() ? Think() : SetAllColor(Shade(speak_color_, 60));
             break;
-        }
         case kDeviceStateUpgrading: {
             StripColor color = { low_brightness_, default_brightness_, low_brightness_ };
             Blink(color, 100);

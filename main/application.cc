@@ -54,7 +54,7 @@ Application::Application() : notify_player_(audio_service_) {
                 Application* app = (Application*)arg;
                 app->Schedule([app]() {
                     // Any state change stops the timer, so we are still in the follow-up window
-                    if (app->GetDeviceState() == kDeviceStateListening) {
+                    if (app->GetDeviceState() == kDeviceStateListening && !app->thinking_) {
                         bool voice = app->audio_service_.IsVoiceDetected();
                         ESP_LOGI(TAG, "%s: back to idle", voice ? "Time is up" : "Nobody spoke");
                         if (voice && app->protocol_) {
@@ -88,7 +88,39 @@ Application::~Application() {
     vEventGroupDelete(event_group_);
 }
 
-bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }
+bool Application::SetDeviceState(DeviceState state) {
+    if (state != kDeviceStateSpeaking) {
+        thinking_ = false;  // however the wait ended, the ring stops turning
+    }
+    return state_machine_.TransitionTo(state);
+}
+
+void Application::SetThinking(bool thinking) {
+    if (thinking_.exchange(thinking) != thinking) {
+        Schedule([]() { Board::GetInstance().GetLed()->OnStateChanged(); });
+    }
+}
+
+void Application::SetCharacterColors(const cJSON* json) {
+    auto read = [json](const char* name) {
+        auto list = cJSON_GetObjectItem(json, name);
+        int rgb = 0;
+        for (int i = 0; i < 3; i++) {
+            auto part = cJSON_GetArrayItem(list, i);
+            if (!cJSON_IsNumber(part) || part->valueint < 0 || part->valueint > 255) {
+                return 0;
+            }
+            rgb = rgb << 8 | part->valueint;
+        }
+        return rgb;
+    };
+    int color = read("color"), speak_color = read("speak_color");
+    if (color != 0 && speak_color != 0) {
+        Schedule([color, speak_color]() {
+            Board::GetInstance().GetLed()->SetColors(color, speak_color);
+        });
+    }
+}
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
@@ -640,6 +672,7 @@ void Application::InitializeProtocol() {
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking && !aborted_) {
             silent_seconds_ = 0;
+            SetThinking(false);
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -728,7 +761,9 @@ void Application::InitializeProtocol() {
                 Schedule([this]() {
                     aborted_ = false;
                     last_reply_is_question_ = false;
-                    SetDeviceState(kDeviceStateSpeaking);
+                    if (SetDeviceState(kDeviceStateSpeaking)) {
+                        SetThinking(true);  // until the first sound
+                    }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
@@ -774,9 +809,7 @@ void Application::InitializeProtocol() {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
-                    // The server heard the answer: the reply is coming, the window is over
-                    follow_up_ms_ = 0;
-                    esp_timer_stop(follow_up_timer_);
+                    ReplyIsComing();
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -795,8 +828,22 @@ void Application::InitializeProtocol() {
             }
         } else if (strcmp(type->valuestring, "nexus") == 0) {
             auto event = cJSON_GetObjectItem(root, "event");
-            if (cJSON_IsString(event) && strcmp(event->valuestring, "music") == 0) {
+            if (!cJSON_IsString(event)) {
+                return;
+            }
+            if (strcmp(event->valuestring, "music") == 0) {
                 radio_on_ = cJSON_IsTrue(cJSON_GetObjectItem(root, "on"));
+            } else if (strcmp(event->valuestring, "color") == 0) {
+                SetCharacterColors(root);
+            } else if (strcmp(event->valuestring, "thinking") == 0) {
+                Schedule([this]() { ReplyIsComing(); });
+            } else if (strcmp(event->valuestring, "nothing") == 0) {
+                Schedule([this]() {
+                    if (GetDeviceState() == kDeviceStateListening && thinking_) {
+                        SetThinking(false);
+                        StartFollowUpWindow();  // it is still listening
+                    }
+                });
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
@@ -1359,6 +1406,7 @@ void Application::StartListeningAudio() {
     // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
     if (play_popup_on_listening_) {
         play_popup_on_listening_ = false;
+        Board::GetInstance().GetLed()->OnActivated();
         audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
     }
 }
@@ -1375,6 +1423,16 @@ void Application::StartFollowUpWindow() {
         int wait_ms = audio_service_.IsVoiceDetected() ? 15000 : follow_up_ms_;
         esp_timer_start_once(follow_up_timer_, wait_ms * 1000);
     }
+}
+
+// The server has heard the user: the window to talk is over, CheckServerIsAlive watches from here
+void Application::ReplyIsComing() {
+    if (GetDeviceState() != kDeviceStateListening || pending_listening_start_) {
+        return;  // it is about a question that K2 or the wake word has cancelled
+    }
+    follow_up_ms_ = 0;
+    esp_timer_stop(follow_up_timer_);
+    SetThinking(true);
 }
 
 void Application::ConfigureWakeWordForListening() {
@@ -1615,6 +1673,7 @@ void Application::Schedule(std::function<void()>&& callback) {
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
+    SetThinking(false);
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }
