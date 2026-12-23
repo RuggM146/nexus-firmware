@@ -56,6 +56,8 @@ struct Night {
 struct BoardSettings {
     int alarm_volume = 100;
     bool led_music = true;
+    std::string led_show = "character";  // or "color", which is led_color, or "rainbow"
+    std::string led_color = "#ff0000";
     bool interrupt = true;
 };
 
@@ -82,7 +84,7 @@ static constexpr size_t kMaxReminderText = 160;  // bytes, as all of these
 static constexpr size_t kMaxDateName = 60;
 static constexpr size_t kMaxMemoryText = 200;
 static constexpr size_t kMaxSong = 60;
-static constexpr size_t kMaxJson = 7800;  // a copy in the flash takes 8176
+static constexpr size_t kMaxJson = 7850;  // a copy in the flash takes 8176
 
 // At boot, before anything reads it
 void LoadDoc();

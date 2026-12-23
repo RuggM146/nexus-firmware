@@ -172,6 +172,9 @@ public:
     static inline std::atomic<bool> interrupt = true;
     // The user's choice: the ring follows a song or the radio
     static inline std::atomic<bool> led_music = true;
+    // The colour it follows it with: 0xRRGGBB, or one of these two
+    static constexpr int kCharacterColor = -1, kRainbow = -2;
+    static inline std::atomic<int> music_color = kCharacterColor;
     bool RingFollowsMusic() const { return led_music && (song_playing_ || radio_on_); }
     bool SleepSoundPlays() const { return sleep_sound_; }
     enum class AskResult { kAsked, kNoServer, kBusy };

@@ -615,10 +615,19 @@ static void TestDocument() {
     assert(old.alarms[0].sound == "soft" && !old.alarms[0].gradual && old.alarms[0].song.empty());
     assert(old.alarms[1].at == 1798005900 && old.alarms[1].id == 3 && !old.alarms[1].morning);
     assert(old.memory[1].text == "Le piace il caff\xC3\xA8 \"lungo\"" && old.night.leds == "off");
-    assert(old.settings.alarm_volume == 80 && !old.settings.led_music);
+    assert(old.settings.alarm_volume == 80 && !old.settings.led_music && old.settings.led_show == "character");
     const std::string json = DocToJson(old);
     BoardDoc again;
     assert(ReadOwnDoc(json, again) && DocToJson(again) == json && again.alarms[1].at == 1798005900);
+
+    // The lights of the music
+    BoardDoc lights;
+    assert(ReadError(ReadDoc, R"({"settings":{"led_show":"color","led_color":"#0aF29c"}})", lights).empty());
+    assert(ReadOwnDoc(DocToJson(lights), again) && again.settings.led_show == "color" && again.settings.led_color == "#0aF29c");
+    for (const char* wrong : {R"("led_show":"disco")", R"("led_color":"red")", R"("led_color":"#12345g")",
+                              R"("led_color":"#12345")", R"("led_color":255)"}) {
+        assert(!Reads(std::string(R"({"settings":{)") + wrong + "}}"));
+    }
 
     // All the new parts, there and back
     const std::string parts =

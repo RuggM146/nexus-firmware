@@ -68,6 +68,7 @@ private:
     int breathe_step_ = 0;
     int loudest_ = 0;        // of the music in the last seconds
     int music_percent_ = 0;
+    int hue_ = 0, hue_turn_ = 1;  // of the rainbow: where it is, and which way it turns
 
     // Every pixel passes here
     void SetPixel(int index, StripColor color);

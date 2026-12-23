@@ -2,6 +2,7 @@
 #include "application.h"
 #include "settings.h"
 #include <esp_log.h>
+#include <esp_random.h>
 #include <algorithm>
 
 #define TAG "CircularStrip"
@@ -19,6 +20,14 @@ static StripColor Shade(int rgb, int percent) {
 // The same colour, a quarter of the way to white
 static int Lighter(int rgb) { return rgb - (rgb >> 2 & 0x3F3F3F) + 0x3F3F3F; }
 
+// A colour of the rainbow: red at 0 degrees, green at 120, blue at 240, red again at 360
+static int Hue(int degrees) {
+    auto part = [=](int peak) {
+        const int distance = std::abs((degrees + 540 - peak) % 360 - 180);
+        return std::clamp(510 - distance * 255 / 60, 0, 255);
+    };
+    return part(0) << 16 | part(120) << 8 | part(240);
+}
 
 CircularStrip::CircularStrip(gpio_num_t gpio, uint16_t max_leds) : max_leds_(max_leds) {
     // If the gpio is not connected, you should use NoLed class
@@ -257,18 +266,30 @@ void CircularStrip::Think() {
 }
 
 // One steady colour; with music its strength follows the sound, against the loudest of the last
-// seconds: a quiet song moves it as much as a loud one
+// seconds: a quiet song moves it as much as a loud one. The rainbow also turns, faster when it is
+// loud, and a strong beat sends it the other way from a random colour.
 void CircularStrip::Speak() {
     StartStripTask(50, [this]() {
         auto& app = Application::GetInstance();
-        int percent = 60;
+        int percent = 60, color = speak_color_;
+        bool rainbow = false;
         if (app.RingFollowsMusic()) {
+            const int chosen = Application::music_color, before = music_percent_;
             int level = app.GetAudioService().OutputLevel();
             loudest_ = std::max({level, loudest_ - loudest_ / 256, 200});
             int part = level * 100 / loudest_;
             percent = music_percent_ = std::max(15 + part * part * 85 / 10000, music_percent_ - 8);
+            rainbow = chosen == Application::kRainbow;
+            color = chosen >= 0 ? chosen : color;
+            if (percent > before + 40) {
+                hue_turn_ = -hue_turn_;
+                hue_ += esp_random() % 360;
+            }
+            hue_ = (hue_ + 360 + hue_turn_ * (2 + percent / 8)) % 360;
         }
-        std::fill(colors_.begin(), colors_.end(), Shade(speak_color_, percent));
+        for (int i = 0; i < max_leds_; i++) {
+            colors_[i] = Shade(rainbow ? Hue(hue_ + i * 360 / max_leds_) : color, percent);
+        }
         ShowColors();
     });
 }

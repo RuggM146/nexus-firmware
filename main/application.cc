@@ -693,13 +693,14 @@ void Application::InitializeProtocol() {
         }
     });
 
-    protocol_->OnAudioChannelClosed([this, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    protocol_->OnAudioChannelClosed([this]() {
         Schedule([this]() {
-            // An old channel, silent for 2 minutes, was replaced by a new one: the conversation goes on
+            // An old channel, silent for 2 minutes, was replaced by a new one: the conversation goes on.
+            // With the Wi-Fi already asleep the new one took 2 s to open.
             if (protocol_ && protocol_->IsAudioChannelOpened()) {
                 return;
             }
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             // When the board itself hangs up it is idle by now. In the follow-up window the server

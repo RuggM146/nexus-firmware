@@ -52,6 +52,15 @@ static std::atomic<bool> card_copy_due_ = false;
 
 // ---- the document
 
+static void ApplySettings() {
+    const auto& settings = doc_.settings;
+    Application::interrupt = settings.interrupt;
+    Application::led_music = settings.led_music;
+    Application::music_color = settings.led_show == "rainbow" ? Application::kRainbow
+                               : settings.led_show == "color" ? std::stoi(settings.led_color.substr(1), nullptr, 16)
+                                                              : Application::kCharacterColor;
+}
+
 void LoadDoc() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::string text;
@@ -65,8 +74,7 @@ void LoadDoc() {
         return;
     }
     doc_ = std::move(doc);
-    Application::interrupt = doc_.settings.interrupt;
-    Application::led_music = doc_.settings.led_music;
+    ApplySettings();
     ESP_LOGI(TAG, "Revision %u: %u alarms, %u reminders, %u dates, %u memories", (unsigned)Store().sequence(),
              (unsigned)doc_.alarms.size(), (unsigned)doc_.reminders.size(), (unsigned)doc_.dates.size(),
              (unsigned)doc_.memory.size());
@@ -112,8 +120,7 @@ Result ChangeDoc(const std::function<std::string(BoardDoc&)>& change, const std:
         return {false, "Non sono riuscito a salvare: riprova."};
     }
     doc_ = std::move(doc);
-    Application::interrupt = doc_.settings.interrupt;
-    Application::led_music = doc_.settings.led_music;
+    ApplySettings();
     card_copy_due_ = true;
     ESP_LOGI(TAG, "Saved revision %u, %u bytes", (unsigned)Store().sequence(), (unsigned)json.size());
     return {true, done};

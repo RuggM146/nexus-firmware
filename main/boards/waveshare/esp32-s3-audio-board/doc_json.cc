@@ -109,9 +109,16 @@ std::string ReadNight(const cJSON* json, Night& night) {
     return "";
 }
 
+static bool IsColor(const std::string& text) {
+    return text.size() == 7 && text[0] == '#' && text.find_first_not_of("0123456789abcdefABCDEF", 1) == std::string::npos;
+}
+
 std::string ReadSettings(const cJSON* json, BoardSettings& settings) {
     if (!cJSON_IsObject(json) || !ReadInt(json, "alarm_volume", 0, 100, settings.alarm_volume) ||
-        !ReadBool(json, "led_music", settings.led_music) || !ReadBool(json, "interrupt", settings.interrupt)) {
+        !ReadBool(json, "led_music", settings.led_music) || !ReadBool(json, "interrupt", settings.interrupt) ||
+        !ReadText(json, "led_show", 9, settings.led_show) ||
+        !OneOf(settings.led_show, {"character", "color", "rainbow"}) ||
+        !ReadText(json, "led_color", 7, settings.led_color) || !IsColor(settings.led_color)) {
         return "Impostazioni non valide.";
     }
     return "";
@@ -254,6 +261,8 @@ std::string DocToJson(const BoardDoc& doc) {
     auto settings = cJSON_AddObjectToObject(root.get(), "settings");
     cJSON_AddNumberToObject(settings, "alarm_volume", doc.settings.alarm_volume);
     cJSON_AddBoolToObject(settings, "led_music", doc.settings.led_music);
+    cJSON_AddStringToObject(settings, "led_show", doc.settings.led_show.c_str());
+    cJSON_AddStringToObject(settings, "led_color", doc.settings.led_color.c_str());
     cJSON_AddBoolToObject(settings, "interrupt", doc.settings.interrupt);
     CJsonStringUniquePtr text(cJSON_PrintUnformatted(root.get()));
     return text == nullptr ? "" : text.get();
