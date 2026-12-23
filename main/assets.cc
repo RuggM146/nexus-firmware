@@ -521,7 +521,8 @@ bool Assets::Download(std::string url,
         return false;
     }
 
-    if (content_length > partition_->size) {
+    // Nexus: the last 16 KB hold the user's data (board_doc.cc of the audio board)
+    if (content_length > partition_->size - 16 * 1024) {
         ESP_LOGE(TAG, "Assets file size (%u) is larger than partition size (%lu)", content_length,
                  partition_->size);
         return false;

@@ -1,0 +1,94 @@
+#include "rtc_clock.h"
+
+#include <atomic>
+#include <ctime>
+
+#include <esp_log.h>
+#include <sys/time.h>
+
+#define TAG "RtcClock"
+
+static constexpr uint8_t kAddress = 0x51;
+static constexpr uint8_t kControl1 = 0x00;
+static constexpr uint8_t kSeconds = 0x04;  // then minutes, hours, day, weekday, month, year: all BCD
+
+// I2cDevice restarts the board at the first error: an alarm clock must not
+static i2c_master_dev_handle_t chip_ = nullptr;
+static std::atomic<const char*> source_ = "none";
+
+static uint8_t ToBcd(int value) { return value / 10 << 4 | value % 10; }
+static int FromBcd(uint8_t value) { return (value >> 4) * 10 + (value & 0x0F); }
+
+bool ClockIsSet() {
+    return time(nullptr) > 1700000000;
+}
+
+const char* ClockSource() {
+    return source_;
+}
+
+static bool ReadRtc(time_t& now) {
+    uint8_t b[7];
+    // All seven in one go: the chip stops counting meanwhile, or the date could change halfway
+    if (i2c_master_transmit_receive(chip_, &kSeconds, 1, b, sizeof(b), 100) != ESP_OK) {
+        ESP_LOGW(TAG, "The clock chip does not answer");
+        return false;
+    }
+    if (b[0] & 0x80) {
+        ESP_LOGI(TAG, "The clock chip lost the time (no battery)");
+        return false;
+    }
+    struct tm tm = {};
+    tm.tm_sec = FromBcd(b[0] & 0x7F);
+    tm.tm_min = FromBcd(b[1] & 0x7F);
+    tm.tm_hour = FromBcd(b[2] & 0x3F);
+    tm.tm_mday = FromBcd(b[3] & 0x3F);
+    tm.tm_mon = FromBcd(b[5] & 0x1F) - 1;
+    tm.tm_year = FromBcd(b[6]) + 100;
+    if (tm.tm_sec > 59 || tm.tm_min > 59 || tm.tm_hour > 23 || tm.tm_mday < 1 || tm.tm_mday > 31 ||
+        tm.tm_mon < 0 || tm.tm_mon > 11) {
+        return false;
+    }
+    now = mktime(&tm);  // no time zone is ever set: local time in, local time out
+    return now > 1700000000;
+}
+
+void StartRtc(i2c_master_bus_handle_t bus) {
+    i2c_device_config_t config = {};
+    config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    config.device_address = kAddress;
+    config.scl_speed_hz = 400 * 1000;
+    if (i2c_master_probe(bus, kAddress, 100) != ESP_OK ||
+        i2c_master_bus_add_device(bus, &config, &chip_) != ESP_OK) {
+        ESP_LOGW(TAG, "No clock chip");
+        chip_ = nullptr;
+    }
+    time_t now;
+    if (chip_ != nullptr && ReadRtc(now)) {
+        struct timeval tv = {.tv_sec = now, .tv_usec = 0};
+        settimeofday(&tv, nullptr);
+        ESP_LOGI(TAG, "Clock set from the chip");
+    }
+    if (ClockIsSet()) {  // a restart keeps the time also without the chip
+        source_ = "rtc";
+    }
+}
+
+void SaveClockToRtc() {
+    source_ = "server";
+    if (chip_ == nullptr) {
+        return;
+    }
+    time_t now = time(nullptr);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    uint8_t control[] = {kControl1, 0};  // running, 24 hours
+    // Writing the seconds also clears the mark of the lost time
+    uint8_t date[] = {kSeconds, ToBcd(tm.tm_sec), ToBcd(tm.tm_min), ToBcd(tm.tm_hour),
+                      ToBcd(tm.tm_mday), (uint8_t)tm.tm_wday, ToBcd(tm.tm_mon + 1),
+                      ToBcd(tm.tm_year % 100)};
+    if (i2c_master_transmit(chip_, control, sizeof(control), 100) != ESP_OK ||
+        i2c_master_transmit(chip_, date, sizeof(date), 100) != ESP_OK) {
+        ESP_LOGW(TAG, "The clock chip did not take the time");
+    }
+}

@@ -1,5 +1,6 @@
 #include "ota.h"
 #include "assets/lang_config.h"
+#include "board_key.h"
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
 #include "settings.h"
@@ -112,6 +113,9 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     if (has_serial_number_) {
         http->SetHeader("Serial-Number", serial_number_.c_str());
         ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(), serial_number_.c_str());
+    }
+    if (auto key = BoardKeyFor(GetCheckVersionUrl()); !key.empty()) {
+        http->SetHeader("X-Nexus-Key", key);
     }
     http->SetHeader("User-Agent", user_agent);
     http->SetHeader("Accept-Language", Lang::CODE);
@@ -273,6 +277,7 @@ NetworkResult<> Ota::CheckVersion() {
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);
             has_server_time_ = true;
+            board.OnServerTime();
         }
     } else {
         ESP_LOGW(TAG, "No server_time section found!");

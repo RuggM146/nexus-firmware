@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include <dirent.h>
+#include <sys/stat.h>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
 #include <esp_random.h>
@@ -111,6 +112,34 @@ int CountSdSongs() {
     }
     ReadSongs();
     return std::count(songs_.begin(), songs_.end(), '\n');
+}
+
+SdInfo ReadSdInfo() {
+    SdInfo info = {.songs = CountSdSongs()};
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t total, free;
+    if (info.songs >= 0 && esp_vfs_fat_info(kMountPoint, &total, &free) == ESP_OK) {
+        info.free_mb = free >> 20;
+        info.total_mb = total >> 20;
+    }
+    return info;
+}
+
+void WriteSdBackup(const std::string& json) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!Mount()) {
+        return;
+    }
+    mkdir("/sdcard/Nexus", 0775);  // fails when it is there already: harmless
+    FILE* file = fopen("/sdcard/Nexus/backup.json", "w");
+    if (file == nullptr) {
+        ESP_LOGW(TAG, "The backup cannot be written");
+        return;
+    }
+    size_t written = fwrite(json.data(), 1, json.size(), file);
+    if (fclose(file) != 0 || written != json.size()) {
+        ESP_LOGW(TAG, "The backup was not written in full");
+    }
 }
 
 // "Caffè_Nero" -> " caffe nero ": lower case, no accents, every word between spaces

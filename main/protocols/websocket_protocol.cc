@@ -1,5 +1,6 @@
 #include "websocket_protocol.h"
 #include "application.h"
+#include "board_key.h"
 #include "board.h"
 #include "settings.h"
 #include "system_info.h"
@@ -104,6 +105,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
     websocket_->SetHeader("Protocol-Version", std::to_string(version_).c_str());
     websocket_->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+    if (auto key = BoardKeyFor(url); !key.empty()) {
+        websocket_->SetHeader("X-Nexus-Key", key.c_str());
+    }
 
     websocket_->OnData([this](const char* data, size_t len, bool binary) {
         if (binary) {
