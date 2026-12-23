@@ -1,10 +1,14 @@
 // The logic of the board that needs no board. On a computer, from this folder, for example:
-//   cl /std:c++20 /EHsc rules_test.cc && rules_test
-//   g++ -std=c++20 rules_test.cc -o rules_test && ./rules_test
+//   J=../../../../../managed_components/espressif__cjson/cJSON; gcc -c $J/cJSON.c -o cJSON.o
+//   g++ -std=c++20 -I../../../.. -I$J rules_test.cc ../doc_json.cc cJSON.o -o rules_test && ./rules_test
 #undef NDEBUG
 #include "../alarm_rules.h"
+#include "../board_doc.h"
 #include "../two_copies.h"
+#include "../../../../cjson_utils.h"
 #include "../../../../notify/playlist.h"
+#include "../../../../notify/sleep_sound.h"
+#include "../../../../update_rules.h"
 
 #include <cassert>
 #include <cstdio>
@@ -266,6 +270,457 @@ static void TestAlarmsOfTheChange() {
     assert(Rings(autumn_evening, 2, 30, true, 0, 0, autumn + 600) == autumn + 1800);
 }
 
+struct TestReminder {
+    int id;
+    std::string date;
+    int hour, minute, days;
+    bool on;
+    int64_t at;
+};
+
+// What the alarm task does with one reminder, second by second: every time (UTC) it is said. The board is
+// off or busy from `off` to `on`. What is said is kept, as in the flash: `off` can come at any second.
+static std::vector<int64_t> Said(int64_t from, int64_t to, const std::string& date, int hour, int minute, int days,
+                                 int64_t off = 0, int64_t on = 0) {
+    std::vector<int64_t> said;
+    int offset = ItalyOffset(from);
+    int64_t now = from + offset * 60;
+    std::vector<TestReminder> list = {{1, date, hour, minute, days, true, 0}};
+    for (int64_t utc = from; utc < to; utc++, now++) {
+        if (utc >= off && utc < on) {
+            continue;
+        }
+        MoveClock(now, offset);
+        SettleReminders(list, utc, offset);
+        assert(!SettleReminders(list, utc, offset));  // once is enough: the flash is not written every second
+        if (FirstDue(list, utc, offset) != list.end()) {
+            said.push_back(utc);
+            ReminderSaid(list[0], utc);
+        }
+    }
+    // One with a date is off as soon as its moment is over, said or not
+    assert(list[0].on == (date.empty() || LocalTime(date, hour, minute) >= to + offset * 60));
+    return said;
+}
+
+static void TestDates() {
+    assert(LocalTime("1970-01-02", 1, 2) == kDay + 3720);
+    assert(LocalTime("2026-12-31", 23, 59) == Utc(2026, 12, 31, 23, 59));
+    assert(LocalTime("2028-02-29", 0, 0) == Utc(2028, 2, 29, 0));
+    for (const char* wrong : {"", "2027-02-29", "2026-13-01", "2026-00-10", "2026-04-31", "2026-4-3", "2026/12/24",
+                              "26-12-2024", "2026-12-24 ", "2026-12-2x", "1969-12-31", "-026-12-24"}) {
+        assert(LocalTime(wrong, 0, 0) == -1);
+    }
+    assert(IsDate(29, 2, 0) && IsDate(29, 2, 2028) && IsDate(29, 2, 2000) && !IsDate(29, 2, 2027));
+    assert(!IsDate(29, 2, 1900) && !IsDate(30, 2, 0) && !IsDate(31, 4, 0) && !IsDate(0, 1, 0) && !IsDate(1, 13, 0));
+
+    // Today counts, all day; tomorrow it is next year's
+    assert(NextDate(24, 12, Utc(2026, 12, 24, 0)) == Utc(2026, 12, 24, 0));
+    assert(NextDate(24, 12, Utc(2026, 12, 24, 23, 59, 59)) == Utc(2026, 12, 24, 0));
+    assert(NextDate(24, 12, Utc(2026, 12, 25, 0)) == Utc(2027, 12, 24, 0));
+    assert(NextDate(1, 1, Utc(2026, 12, 31, 23, 59, 59)) == Utc(2027, 1, 1, 0));
+    // 29 February
+    assert(NextDate(29, 2, Utc(2027, 2, 27, 12)) == Utc(2027, 2, 28, 0));
+    assert(NextDate(29, 2, Utc(2027, 2, 28, 23, 59)) == Utc(2027, 2, 28, 0));
+    assert(NextDate(29, 2, Utc(2027, 3, 1, 0)) == Utc(2028, 2, 29, 0));
+    assert(NextDate(29, 2, Utc(2028, 2, 28, 12)) == Utc(2028, 2, 29, 0));
+    assert(NextDate(28, 2, Utc(2028, 2, 29, 0)) == Utc(2029, 2, 28, 0));
+}
+
+static void TestReminders() {
+    using List = std::vector<int64_t>;
+    // Winter: 18:00 is 17:00 UTC. In time, late, and too late
+    const int64_t day = Utc(2026, 12, 24, 0), when = day + 17 * 3600;
+    assert(Said(day, day + kDay, "2026-12-24", 18, 0, 0) == List{when});
+    assert(Said(day, day + kDay, "2026-12-24", 18, 0, 0, when - 60, when + 7199) == List{when + 7199});
+    assert(Said(day, day + kDay, "2026-12-24", 18, 0, 0, when - 60, when + 7200).empty());
+    assert(Said(day, day + kDay, "2026-12-25", 18, 0, 0).empty());
+    assert(Said(when + 1, day + 2 * kDay, "2026-12-24", 18, 0, 0).empty());  // written when it was over
+    // Every day, and a restart just after it was said does not say it again
+    assert(Said(day, day + 2 * kDay, "", 18, 0, 127, when + 1, when + 60) == (List{when, when + kDay}));
+    assert(Said(day, day + 3 * kDay, "", 18, 0, 1 << 4) == List{when + kDay});  // 24/12/2026 is a Thursday
+    // Midnight, late over midnight, New Year, 29 February
+    assert(Said(day, day + kDay, "2026-12-25", 0, 0, 0) == List{day + 23 * 3600});
+    assert(Said(day, day + 2 * kDay, "2026-12-24", 23, 30, 0, day + 22 * 3600, day + kDay) == List{day + kDay});
+    assert(Said(day, day + 2 * kDay, "", 23, 30, 1 << 3, day + 22 * 3600, day + kDay) == List{day + kDay});
+    const int64_t eve = Utc(2026, 12, 31, 12);
+    assert(Said(eve, eve + kDay, "2027-01-01", 0, 0, 0) == List{Utc(2026, 12, 31, 23)});
+    assert(Said(eve, eve + kDay, "", 0, 5, 127) == List{Utc(2026, 12, 31, 23, 5)});
+    assert(Said(Utc(2028, 2, 28, 12), Utc(2028, 3, 1, 12), "2028-02-29", 9, 0, 0) == List{Utc(2028, 2, 29, 8)});
+
+    // The night of March: 02:30 does not exist, it is said at 03:00
+    const int64_t spring = Utc(2027, 3, 28, 1), autumn = Utc(2027, 10, 31, 1);
+    for (const char* date : {"2027-03-28", ""}) {
+        const int64_t from = spring - 5 * 3600, to = spring + 12 * 3600;
+        assert(Said(from, to, date, 2, 30, 127) == List{spring});
+        assert(Said(from, to, date, 1, 59, 127) == List{spring - 60});
+        assert(Said(from, to, date, 9, 0, 127) == List{Utc(2027, 3, 28, 7)});
+        // Late across the change: two hours that really pass
+        assert(Said(from, to, date, 1, 30, 127, spring - 3600, spring + 5399) == List{spring + 5399});
+        assert(Said(from, to, date, 1, 30, 127, spring - 3600, spring + 5400).empty());
+    }
+    // October: 02:30 comes twice, it is said the first time only
+    for (const char* date : {"2027-10-31", ""}) {
+        const int64_t from = autumn - 5 * 3600, to = autumn + 12 * 3600;
+        assert(Said(from, to, date, 2, 30, 127) == List{autumn - 1800});
+        assert(Said(from, to, date, 2, 30, 127, autumn - 1799, autumn + 1) == List{autumn - 1800});
+        assert(Said(from, to, date, 2, 30, 127, autumn - 3600, autumn + 60) == List{autumn + 60});
+        assert(Said(from, to, date, 1, 30, 127, autumn - 7200, autumn + 1799) == List{autumn + 1799});
+        assert(Said(from, to, date, 1, 30, 127, autumn - 7200, autumn + 1800).empty());
+        assert(Said(from, to, date, 9, 0, 127) == List{Utc(2027, 10, 31, 8)});
+    }
+    // "Alle 2:30", said at 02:10 for the second time
+    assert(Said(autumn + 600, autumn + 7200, "2027-10-31", 2, 30, 0) == List{autumn + 1800});
+
+    // A clock that was a day ahead: today's is still said. Set back by some seconds: not twice
+    assert(ReminderDue("", 18, 0, 127, when + kDay, when, 60) == when);
+    assert(ReminderDue("", 18, 0, 127, when + 3, when + 1, 60) == 0);
+
+    // Two at the same second, and one that waits longer: each once, in order
+    std::vector<TestReminder> list = {{1, "", 18, 0, 127, true, day},
+                                      {2, "2026-12-24", 18, 0, 0, true, day},
+                                      {3, "2026-12-24", 17, 30, 0, true, day},
+                                      {4, "2026-12-24", 17, 0, 0, false, day},
+                                      {5, "2026-12-24", 17, 0, 0, true, 0}};  // its `at` is still to be worked out
+    std::string order;
+    for (int64_t utc = when; utc < when + 60; utc++) {
+        auto it = FirstDue(list, utc, 60);
+        if (it != list.end()) {
+            order += std::to_string(it->id);
+            assert(NewestDue(list, utc, 60) == when);
+            ReminderSaid(list[it - list.begin()], utc);
+        }
+    }
+    assert(order == "312");
+    list.clear();
+    assert(FirstDue(list, when, 60) == list.end() && NewestDue(list, when, 60) == 0);
+
+    assert(RetrySeconds(0) == 60 && RetrySeconds(1) == 120 && RetrySeconds(3) == 480);
+    assert(RetrySeconds(4) == 900 && RetrySeconds(100) == 900);
+    assert(ReminderVolume(60, -1) == 60 && ReminderVolume(5, -1) == 20 && ReminderVolume(60, 30) == 30);
+    assert(ReminderVolume(25, 30) == 25 && ReminderVolume(60, 0) == 20 && ReminderVolume(0, 100) == 20);
+}
+
+// The server does not answer from the first try to `back`: when the board tries, "!" with "Hai un promemoria"
+static std::string Tries(int64_t back, std::vector<int64_t> due, int64_t until) {
+    ReminderTries tries;
+    uint32_t answers = 7;
+    std::string log;
+    for (int64_t now = 0; now < until; now++) {
+        answers += now >= back && now % 25 == 0;
+        int64_t newest = 0;
+        for (int64_t when : due) {
+            newest = when <= now ? std::max(newest, when) : newest;
+        }
+        if (newest == 0 || !tries.MayTry(newest, now, answers)) {
+            continue;
+        }
+        log += (log.empty() ? "" : " ") + std::to_string(now) + (tries.IsNew(newest) ? "!" : "");
+        tries.Failed(newest, now, answers);
+    }
+    return log;
+}
+
+static void TestReminderTries() {
+    // No server for an hour: said once that there is one, then nothing until the server answers
+    assert(Tries(3600, {10}, 3601) == "10! 3600");
+    // It comes back at once, but not before a minute
+    assert(Tries(20, {10}, 80) == "10! 70");
+    // A second one meanwhile is told too
+    assert(Tries(3600, {10, 500}, 3601) == "10! 500! 3600");
+    // An old server answers but never says it: less and less often
+    assert(Tries(0, {10}, 7200) == "10! 70 190 430 910 1810 2710 3610 4510 5410 6310");
+    ReminderTries tries;
+    tries.Failed(5, 100, 1);
+    tries.Said();
+    assert(tries.MayTry(5, 101, 1) && !tries.IsNew(5) && tries.IsNew(6));  // the next in the list, at once
+}
+
+// The bootloader and the board around an update: see bootloader_utility.c
+struct FakeUpdates {
+    enum State { kValid, kNew, kPending, kAborted, kEmpty };
+    struct Slot {
+        std::string version;
+        State state;
+    } slots[2] = {{"3.1.0", kValid}, {"", kEmpty}};
+    int active = 0;
+    UpdateNotes notes;
+
+    const std::string& Running() { return slots[active].version; }
+    void Download(const std::string& version, bool finished = true) {
+        slots[1 - active] = {version, kEmpty};
+        notes.tried = version;
+        if (finished) {
+            slots[1 - active].state = kNew;
+            active = 1 - active;
+        }
+    }
+    void Boot(bool power_lost, bool from_deep_sleep = false) {
+        auto& slot = slots[active];
+        if (!from_deep_sleep && slot.state == kPending) {
+            slot.state = kAborted;
+            active = 1 - active;
+        } else if (slot.state == kNew) {
+            slot.state = kPending;
+        }
+        const auto& other = slots[1 - active];
+        JudgeUpdate(notes, Running(), other.state == kAborted ? other.version : "", power_lost);
+    }
+    void Good() {
+        slots[active].state = kValid;
+        UpdateIsGood(notes);
+    }
+};
+
+static void TestUpdates() {
+    FakeUpdates board;
+    board.Boot(true);
+    board.Download("3.1.1");
+    board.Boot(false);
+    assert(board.Running() == "3.1.1" && board.notes.tried == "3.1.1" && board.notes.failed.empty());
+    board.Good();
+    board.Boot(true);
+    assert(board.Running() == "3.1.1" && board.notes.tried.empty() && board.notes.failed.empty());
+
+    // It crashes before it is found good: back, and not again
+    board.Download("3.1.2");
+    board.Boot(false);
+    board.Boot(false);
+    assert(board.Running() == "3.1.1" && board.notes.failed == "3.1.2" && board.notes.tried.empty());
+    board.Boot(true);
+    board.Boot(false);
+    assert(board.notes.failed == "3.1.2" && board.Running() == "3.1.1");
+    board.Download("3.1.3");  // a newer one is tried
+    board.Boot(false);
+    board.Good();
+    assert(board.Running() == "3.1.3");
+
+    // The power goes in the first minutes: tried once more, the second time it is enough
+    FakeUpdates cut;
+    cut.Download("3.1.1");
+    cut.Boot(false);
+    cut.Boot(true);
+    assert(cut.Running() == "3.1.0" && cut.notes.failed.empty() && cut.notes.cut == "3.1.1");
+    FakeUpdates twice = cut;
+    cut.Download("3.1.1");
+    cut.Boot(false);
+    cut.Good();
+    assert(cut.Running() == "3.1.1" && cut.notes.cut.empty() && cut.notes.failed.empty());
+    twice.Download("3.1.1");
+    twice.Boot(false);
+    twice.Boot(true);
+    assert(twice.Running() == "3.1.0" && twice.notes.failed == "3.1.1");
+
+    // Flat battery during the trial: the board wakes up in the same version, still on trial
+    FakeUpdates flat;
+    flat.Download("3.1.1");
+    flat.Boot(false);
+    flat.Boot(false, true);
+    assert(flat.Running() == "3.1.1" && flat.notes.tried == "3.1.1" && flat.notes.failed.empty());
+    flat.Good();
+    assert(flat.notes.tried.empty());
+
+    // The power goes before the end of the download; a USB flash during the trial: nothing to judge
+    FakeUpdates half;
+    half.Download("3.1.1", false);
+    half.Boot(true);
+    assert(half.Running() == "3.1.0" && half.notes.tried.empty() && half.notes.failed.empty() && half.notes.cut.empty());
+    FakeUpdates usb;
+    usb.Download("3.1.1");
+    usb.Boot(false);
+    usb.slots[0] = {"3.1.0", FakeUpdates::kValid};
+    usb.slots[1] = {"", FakeUpdates::kEmpty};
+    usb.active = 0;
+    usb.Boot(false);
+    assert(usb.notes.tried.empty() && usb.notes.failed.empty() && usb.notes.cut.empty());
+
+    const int64_t minute = 60 * 1000000LL;
+    assert(!HasRunEnough(5 * minute - 1, true) && HasRunEnough(5 * minute, true));
+    assert(!HasRunEnough(600 * minute, false));
+}
+
+static void TestGradualAlarm() {
+    assert(DawnLevel(kDawnSeconds + 5) == 0 && DawnLevel(kDawnSeconds) == 0 && DawnLevel(0) == 255);
+    assert(DawnLevel(-3) == 255 && DawnLevel(kDawnSeconds / 2) == 63);
+    for (int left = kDawnSeconds; left > 0; left--) {
+        const int step = DawnLevel(left - 1) - DawnLevel(left);
+        assert(step == 0 || step == 1);  // no jump that wakes up
+    }
+    assert(RisingVolume(100, 0) == 10 && RisingVolume(100, 30) == 55 && RisingVolume(100, 60) == 100);
+    assert(RisingVolume(80, 0) == 8 && RisingVolume(80, 500) == 80 && RisingVolume(0, 30) == 0);
+    for (int i = 0; i < 60; i++) {
+        assert(RisingVolume(70, i) <= RisingVolume(70, i + 1));
+    }
+
+    // The light looks ahead to the second at which the alarm really rings, also on the nights of the change
+    for (int64_t from : {Utc(2027, 3, 27, 20), Utc(2027, 10, 30, 20), Utc(2026, 12, 31, 20), Utc(2028, 2, 28, 20)}) {
+        for (auto [hour, minute] : {std::pair{0, 0}, std::pair{1, 59}, std::pair{2, 0}, std::pair{2, 30},
+                                    std::pair{3, 0}, std::pair{4, 45}}) {
+            const int64_t rings = Rings(from, hour, minute, false);
+            assert(rings > 0);
+            int offset = ItalyOffset(from);
+            int64_t now = from + offset * 60;
+            for (int64_t utc = from; utc < rings; utc++, now++) {
+                MoveClock(now, offset);
+                assert(NextRepeatedUtc(hour, minute, 127, utc, offset) == rings);
+            }
+            assert(NextRepeatedUtc(hour, minute, 127, rings, 60) >= rings + 23 * 3600);
+        }
+    }
+    assert(NextRepeatedUtc(7, 0, 1, Utc(2026, 12, 24, 12), 60) == Utc(2026, 12, 28, 6));  // Monday only
+    assert(NextRepeatedUtc(7, 0, 127, Utc(2026, 12, 24, 5), 0) == Utc(2026, 12, 24, 7));  // offset not known
+}
+
+static void TestGift() {
+    // The set-up page stays open for an hour: five times, three minutes apart
+    int welcomes = 0, last = 0;
+    for (int second = 0; second < 3600; second++) {
+        if (NextGiftStep(true, false, welcomes, second - last) == GiftStep::kWelcome) {
+            assert(welcomes == 0 ? second == 0 : second - last == 180);
+            welcomes++;
+            last = second;
+        }
+    }
+    assert(welcomes == 5);
+    assert(NextGiftStep(false, false, 0, 0) == GiftStep::kWait);  // connecting
+    assert(NextGiftStep(false, true, 0, 0) == GiftStep::kAskName && NextGiftStep(false, true, 5, 9) == GiftStep::kAskName);
+    assert(!GiftIsOver(0, false) && !GiftIsOver(2, false) && GiftIsOver(3, false) && GiftIsOver(1, true));
+}
+
+// What 3.0.0 wrote in the flash, to the letter
+static constexpr const char* kDoc300 =
+    R"({"alarms":[{"id":1,"h":7,"m":30,"days":31,"on":true,"sound":"soft","label":"Scuola","morning":true},)"
+    R"({"id":3,"h":6,"m":5,"days":0,"on":true,"sound":"classic","label":"","morning":false,"at":1798005900}],)"
+    R"("memory":[{"id":1,"text":"Si chiama Anna"},{"id":2,"text":"Le piace il caff\u00e8 \"lungo\""}],)"
+    R"("night":{"on":true,"start":"22:30","end":"06:45","volume":25,"leds":"off"},)"
+    R"("settings":{"alarm_volume":80,"led_music":false,"interrupt":true}})";
+
+static std::string ReadError(std::string (*read)(const cJSON*, BoardDoc&), const std::string& json, BoardDoc& doc) {
+    CJsonUniquePtr root(cJSON_Parse(json.c_str()));
+    return read(root.get(), doc);
+}
+
+static bool Reads(const std::string& json) {
+    BoardDoc doc;
+    return ReadError(ReadDoc, json, doc).empty();
+}
+
+static void TestDocument() {
+    // The one of 3.0.0 is read as it is, and nothing is lost when it is written again
+    BoardDoc old;
+    assert(ReadOwnDoc(kDoc300, old));
+    assert(old.alarms.size() == 2 && old.reminders.empty() && old.dates.empty() && old.memory.size() == 2);
+    assert(old.alarms[0].sound == "soft" && !old.alarms[0].gradual && old.alarms[0].song.empty());
+    assert(old.alarms[1].at == 1798005900 && old.alarms[1].id == 3 && !old.alarms[1].morning);
+    assert(old.memory[1].text == "Le piace il caff\xC3\xA8 \"lungo\"" && old.night.leds == "off");
+    assert(old.settings.alarm_volume == 80 && !old.settings.led_music);
+    const std::string json = DocToJson(old);
+    BoardDoc again;
+    assert(ReadOwnDoc(json, again) && DocToJson(again) == json && again.alarms[1].at == 1798005900);
+
+    // All the new parts, there and back
+    const std::string parts =
+        R"({"alarms":[{"id":1,"h":7,"m":0,"days":0,"on":true,"sound":"song","song":"Volare","gradual":true}],)"
+        R"("reminders":[{"id":2,"text":"chiamare la mamma","date":"2026-12-24","h":18,"m":5,"days":0,"on":true,"at":5},)"
+        R"({"id":1,"text":"la pastiglia","date":"2026-12-24","h":8,"m":0,"days":127,"on":false}],)"
+        R"("dates":[{"id":1,"name":"Compleanno di Anna","d":29,"m":2,"y":0}]})";
+    BoardDoc doc;
+    assert(ReadError(ReadDoc, parts, doc).empty());
+    assert(doc.alarms[0].sound == "song" && doc.alarms[0].song == "Volare" && doc.alarms[0].gradual);
+    assert(doc.reminders[0].id == 2 && doc.reminders[0].hour == 18 && doc.reminders[0].minute == 5);
+    assert(doc.reminders[0].at == 0);              // nobody else says what has been said
+    assert(doc.reminders[1].date.empty());         // it is repeated: the date does not count
+    assert(doc.dates[0].day == 29 && doc.night.start == "23:00");  // what is missing has its default
+    doc.reminders[0].at = 1798131605;
+    BoardDoc back;
+    assert(ReadOwnDoc(DocToJson(doc), back) && back.reminders[0].at == 1798131605 && back.reminders[1].at == 0);
+    assert(DocToJson(back) == DocToJson(doc));
+
+    // Changing one: what is not said stays
+    Reminder reminder = doc.reminders[0];
+    CJsonUniquePtr change(cJSON_Parse(R"({"id":2,"h":19})"));
+    assert(ReadReminder(change.get(), reminder).empty() && reminder.hour == 19 && reminder.minute == 5);
+    assert(reminder.text == "chiamare la mamma" && reminder.date == "2026-12-24" && reminder.at == 0);
+
+    // The limits
+    auto one = [](const std::string& fields) { return R"({"reminders":[{"text":"x",)" + fields + "}]}"; };
+    assert(Reads(one(R"("date":"2028-02-29")")) && !Reads(one(R"("date":"2027-02-29")")));
+    assert(Reads(one(R"("days":1)")) && !Reads(one(R"("days":128)")) && !Reads(one(R"("h":9)")));
+    assert(!Reads(one(R"("days":1,"h":24)")) && !Reads(one(R"("days":1,"on":1)")));
+    auto text = [](size_t size) {
+        return R"({"reminders":[{"days":1,"text":")" + std::string(size, 'a') + R"("}]})";
+    };
+    assert(Reads(text(160)) && !Reads(text(161)) && !Reads(text(0)));
+    auto date = [](const std::string& fields) { return R"({"dates":[{"name":"x",)" + fields + "}]}"; };
+    assert(Reads(date(R"("d":31,"m":12,"y":1998)")) && Reads(date(R"("d":29,"m":2,"y":2000)")));
+    assert(!Reads(date(R"("d":29,"m":2,"y":2001)")) && !Reads(date(R"("d":31,"m":4)")) && !Reads(date(R"("d":1)")));
+    assert(!Reads(date(R"("d":1,"m":1,"y":1899)")) && !Reads(date(R"("d":1,"m":1,"y":-5)")));
+    auto name = [](size_t size) { return R"({"dates":[{"d":1,"m":1,"name":")" + std::string(size, 'a') + R"("}]})"; };
+    assert(Reads(name(60)) && !Reads(name(61)) && !Reads(name(0)));
+    auto song = [](size_t size) { return R"({"alarms":[{"song":")" + std::string(size, 'a') + R"("}]})"; };
+    assert(Reads(song(60)) && !Reads(song(61)) && !Reads(R"({"alarms":[{"sound":"loud"}]})"));
+    assert(!Reads("[]") && !Reads("") && !Reads(R"({"reminders":{}})") && Reads("{}"));
+    auto many = [](const std::string& list, const std::string& item, int count) {
+        std::string json = "{\"" + list + "\":[" + item;
+        while (--count > 0) {
+            json += "," + item;
+        }
+        return json + "]}";
+    };
+    assert(Reads(many("reminders", R"({"text":"x","days":1})", 20)));
+    assert(!Reads(many("reminders", R"({"text":"x","days":1})", 21)));
+    assert(Reads(many("dates", R"({"name":"x","d":1,"m":1})", 30)) && !Reads(many("dates", R"({"name":"x","d":1,"m":1})", 31)));
+    BoardDoc ids;
+    assert(ReadError(ReadDoc, many("dates", R"({"id":7,"name":"x","d":1,"m":1})", 3), ids).empty());
+    assert(ids.dates[0].id == 7 && ids.dates[1].id == 1 && ids.dates[2].id == 2);
+
+    // Full: whatever still fits also fits in its copy in the flash once every time is worked out
+    BoardDoc full;
+    for (int i = 1; i <= kMaxReminders; i++) {
+        full.reminders.push_back({.id = i, .text = std::string(100, 'a'), .date = "2026-12-24"});
+    }
+    while (DocFits(full, DocToJson(full))) {
+        full.memory.push_back({(int)full.memory.size() + 1, std::string(150, 'b')});
+    }
+    assert(full.memory.size() > 10 && (int)full.memory.size() <= kMaxMemories);
+    full.memory.pop_back();
+    assert(DocFits(full, DocToJson(full)));
+    for (auto& reminder : full.reminders) {
+        reminder.at = 1798131600;
+    }
+    assert(DocFits(full, DocToJson(full)) && DocToJson(full).size() <= kMaxJson && kMaxJson <= 8192 - 16);
+    assert(!DocFits(full, ""));
+    BoardDoc once;
+    once.alarms.push_back({.id = 1});
+    assert(DocFits(once, std::string(kMaxJson - 16, 'x')) && !DocFits(once, std::string(kMaxJson - 15, 'x')));
+    once.alarms[0].days = 127;
+    assert(DocFits(once, std::string(kMaxJson, 'x')) && !DocFits(once, std::string(kMaxJson + 1, 'x')));
+
+    // The power goes while 3.1 writes for the first time over the two copies of 3.0.0
+    constexpr size_t kSize = 8192;
+    std::vector<uint8_t> bytes(2 * kSize, 0xFF);
+    int power = -1, kept = 0, changed = 0;
+    FakeFlash flash{&bytes, &power};
+    TwoCopies<FakeFlash> before(flash, kSize);
+    assert(before.Save("{}") && before.Save(kDoc300));
+    for (int cut = 0; cut < 17000; cut += 487) {
+        auto copy = bytes;
+        FakeFlash cut_flash{&copy, &power};
+        TwoCopies<FakeFlash> store(cut_flash, kSize);
+        std::string found;
+        assert(store.Load(found));
+        power = cut;
+        const bool saved = store.Save(DocToJson(full));
+        power = -1;
+        TwoCopies<FakeFlash> after(cut_flash, kSize);
+        BoardDoc doc;
+        assert(after.Load(found) && ReadOwnDoc(found, doc));
+        assert(saved ? doc.memory.size() == full.memory.size() : doc.memory[0].text == "Si chiama Anna");
+        (saved ? changed : kept)++;
+    }
+    assert(kept > 0 && changed > 0);
+}
+
 static uint32_t NextSeed() {
     static uint32_t seed = 0;
     return ++seed;
@@ -335,12 +790,82 @@ static void TestPlaylist() {
     assert(list.SongEnded(true) && !list.SongEnded(false));
 }
 
+static void TestSleepSounds() {
+    using Kind = SleepSound::Kind;
+    Kind kind;
+    int minutes;
+    assert(SleepSound::Parse("/sleep/rain/30", kind, minutes) && kind == Kind::kRain && minutes == 30);
+    assert(SleepSound::Parse("/sleep/noise/180", kind, minutes) && kind == Kind::kNoise && minutes == 180);
+    assert(!SleepSound::Parse("/sdcard/rain/30.mp3", kind, minutes) && !SleepSound::Parse("/sleep/rain/", kind, minutes));
+
+    assert(SleepGain(0, 1800) == 1 && SleepGain(1500, 1800) == 1 && SleepGain(1650, 1800) == 0.25f);
+    assert(SleepGain(1800, 1800) == 0 && SleepGain(9999, 1800) == 0);
+    assert(SleepGain(200, 300) == 1 && SleepGain(250, 300) == 0.25f);  // a short one: the last third
+
+    std::vector<int16_t> pcm(SleepSound::kRate / 10);
+    for (Kind kind : {Kind::kRain, Kind::kWaves, Kind::kNoise}) {
+        SleepSound sound(kind, 5, 0, 1234567);
+        std::set<std::vector<int16_t>> heard;
+        std::vector<double> power;  // of each second
+        double corners = 0;
+        int before = 0, before2 = 0, corner = 0, parts = 0;
+        while (sound.Read(pcm.data(), pcm.size())) {
+            double sum = 0;
+            for (int sample : pcm) {
+                const int bend = sample - 2 * before + before2;
+                corner = std::max(corner, std::abs(bend));
+                corners += double(bend) * bend / (3000.0 * pcm.size());
+                before2 = before;
+                before = sample;
+                sum += double(sample) * sample / pcm.size();
+                assert(std::abs(sample) < 32767);  // never cut off at the top
+            }
+            if (parts < 1950) {
+                assert(heard.insert({pcm.begin(), pcm.begin() + 16}).second);  // nothing comes back
+            }
+            if (parts++ % 10 == 0) {
+                power.push_back(0);
+            }
+            power.back() += sum / 10;
+        }
+        assert(parts == 3000 && sound.seconds() == 300);
+        auto level = [&](int from, int to) {  // dB under the loudest possible
+            double sum = 0;
+            for (int i = from; i < to; i++) {
+                sum += power[i] / (to - from);
+            }
+            return 10 * std::log10(sum / (32768.0 * 32768.0) + 1e-12);
+        };
+        assert(level(5, 200) > -25 && level(5, 200) < -17);
+        assert(level(0, 1) < level(5, 200) - 6);  // it comes in softly
+        assert(level(270, 300) < level(5, 200) - 18 && level(299, 300) < -60);
+        assert(corner < 12 * std::sqrt(corners));  // a click would stand out of the noise around it
+        for (int i = 5; i < 200; i++) {  // steady, but the waves come and go
+            assert(std::abs(level(i, i + 1) - level(5, 200)) < (kind == Kind::kWaves ? 14 : 4));
+        }
+        // After a pause it goes on from there: softly again, and it ends when it would have
+        SleepSound later(kind, 5, 290, 7);
+        for (parts = 0; later.Read(pcm.data(), pcm.size()); parts++) {
+            assert(parts > 0 || std::abs(pcm[0]) < 4);
+        }
+        assert(parts == 100);
+    }
+}
+
 int main() {
     TestTwoCopies();
     TestAlarms();
     TestNight();
     TestSummerTime();
     TestAlarmsOfTheChange();
+    TestDates();
+    TestDocument();
+    TestReminders();
+    TestReminderTries();
+    TestUpdates();
+    TestGradualAlarm();
+    TestGift();
     TestPlaylist();
+    TestSleepSounds();
     puts("ok");
 }
