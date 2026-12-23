@@ -197,9 +197,6 @@ void WifiBoard::RestartIntoWifiSetup() {
 }
 
 void WifiBoard::LeaveUnusedConfigMode() {
-    if (SsidManager::GetInstance().GetSsidList().empty()) {
-        return;
-    }
     static int quiet_minutes = 0;
     static esp_timer_handle_t timer = nullptr;
     quiet_minutes = 0;
@@ -209,7 +206,8 @@ void WifiBoard::LeaveUnusedConfigMode() {
     esp_timer_create_args_t args = {
         .callback = [](void*) {
             wifi_sta_list_t visitors = {};
-            if (!WifiManager::GetInstance().IsConfigMode() ||
+            // A network may be saved and the phone gone before the page could say "done"
+            if (!WifiManager::GetInstance().IsConfigMode() || SsidManager::GetInstance().GetSsidList().empty() ||
                 (esp_wifi_ap_get_sta_list(&visitors) == ESP_OK && visitors.num > 0) ||
                 Application::alarm_ringing) {
                 quiet_minutes = 0;

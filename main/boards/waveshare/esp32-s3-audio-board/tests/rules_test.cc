@@ -452,6 +452,7 @@ struct FakeUpdates {
         notes.tried = version;
         if (finished) {
             slots[1 - active].state = kNew;
+            UpdateIsGood(notes, Running());  // the old version, in Reboot()
             active = 1 - active;
         }
     }
@@ -468,7 +469,7 @@ struct FakeUpdates {
     }
     void Good() {
         slots[active].state = kValid;
-        UpdateIsGood(notes);
+        UpdateIsGood(notes, Running());
     }
 };
 
@@ -500,6 +501,7 @@ static void TestUpdates() {
     cut.Download("3.1.1");
     cut.Boot(false);
     cut.Boot(true);
+    cut.Good();  // the old version gets its answer from the server, before it downloads again
     assert(cut.Running() == "3.1.0" && cut.notes.failed.empty() && cut.notes.cut == "3.1.1");
     FakeUpdates twice = cut;
     cut.Download("3.1.1");

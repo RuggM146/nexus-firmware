@@ -30,10 +30,15 @@ inline void JudgeUpdate(UpdateNotes& notes, const std::string& running, const st
     notes.tried.clear();
 }
 
-// The version that is running has been found good
-inline void UpdateIsGood(UpdateNotes& notes) {
-    notes.tried.clear();
-    notes.cut.clear();
+// The version that is running has been found good. The notes about another one stay: the old version says
+// this of itself too, also just before it restarts into the new one
+inline void UpdateIsGood(UpdateNotes& notes, const std::string& running) {
+    if (notes.tried == running) {
+        notes.tried.clear();
+    }
+    if (notes.cut == running) {
+        notes.cut.clear();
+    }
 }
 
 // Without an answer from the server: five minutes with the Wi-Fi driver running, also in a house that

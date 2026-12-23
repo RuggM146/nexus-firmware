@@ -91,6 +91,9 @@ static void GiftTask(void*) {
             ESP_LOGI(TAG, "Welcome %d", ++welcomes);
             last = esp_timer_get_time();
             app.PlaySound(Lang::Sounds::OGG_GIFT_HELLO);
+        } else if (step == GiftStep::kAskName && app.GetAudioService().IsMicrophoneOff()) {
+            app.ToggleMicrophone();  // BOOT touched during the set-up, where nothing shows it
+            vTaskDelay(pdMS_TO_TICKS(2000));
         } else if (step == GiftStep::kAskName) {
             CJsonUniquePtr event(cJSON_CreateObject());
             cJSON_AddStringToObject(event.get(), "event", "first_start");

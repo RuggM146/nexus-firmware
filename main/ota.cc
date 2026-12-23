@@ -383,7 +383,7 @@ void Ota::MarkValidAfterAWhile() {
 
 void Ota::MarkCurrentVersionValid() {
     auto notes = ReadUpdateNotes();
-    UpdateIsGood(notes);
+    UpdateIsGood(notes, esp_app_get_description()->version);
     SaveUpdateNotes(notes);
     auto partition = esp_ota_get_running_partition();
     if (strcmp(partition->label, "factory") == 0) {

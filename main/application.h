@@ -166,6 +166,8 @@ public:
     static inline std::atomic<bool> alarm_ringing = false;
     // After this alarm comes the question below, also when the wake word stopped it
     static inline std::atomic<bool> alarm_asks = false;
+    // "Nexus" has been said, with or without a server: it puts out the light before an alarm
+    static inline std::atomic<bool> called = false;
     // The user's choice: "Nexus" is also listened for while it speaks or plays music
     static inline std::atomic<bool> interrupt = true;
     // The user's choice: the ring follows a song or the radio
@@ -246,6 +248,7 @@ private:
     std::atomic<bool> retry_version_check_ = false;
     std::atomic<bool> asking_ = false;  // connecting for Ask or LetServerSpeak: the microphone waits
     bool long_follow_up_ = false;  // what is being said answers LetServerSpeak
+    std::atomic<bool> voice_began_ = false;  // sound has arrived since LetServerSpeak
     AskResult InMainTask(std::function<AskResult()> step);
     AskResult OpenChannelToAsk(const cJSON* event);
     std::atomic<int> silent_seconds_ = 0;  // since the server last sent something

@@ -285,9 +285,10 @@ static void UpdateDawn(int64_t utc, int offset) {
     if (level > 0 && dawn_of_ != next) {
         ESP_LOGI(TAG, "Light before the alarm, %d s to go", (int)(next - utc));
     }
+    const bool was_lit = dawn_of_ != 0;
     dawn_of_ = level > 0 ? next : 0;
-    if (dawn_of_ != 0 && Application::GetInstance().InConversation()) {
-        PutOutDawn();  // "Nexus"
+    if (Application::called.exchange(false) && was_lit) {
+        PutOutDawn();
     }
     auto part = [level](int full) { return static_cast<uint8_t>((full * level + 127) / 255); };
     Strip()->SetDawn(put_out_ == dawn_of_ ? StripColor{} : StripColor{part(kDawn.red), part(kDawn.green),

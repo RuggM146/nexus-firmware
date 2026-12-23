@@ -675,6 +675,7 @@ void Application::InitializeProtocol() {
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking && !aborted_) {
             silent_seconds_ = 0;
+            voice_began_ = true;
             SetThinking(false);
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
@@ -1113,6 +1114,9 @@ void Application::HandleWakeWordDetectedEvent() {
             audio_service_.EnableWakeWordDetection(true);  // it stopped itself
             return;
         }
+    }
+    if (esp_timer_get_time() >= name_until_) {
+        called = true;
     }
     if (!protocol_) {
         ReportServerFailure();
@@ -1926,7 +1930,9 @@ bool Application::PlayAlarmSong(const std::string& path) {
         vTaskDelay(pdMS_TO_TICKS(20));  // the song before this one may still be closing its file
     }
     return InMainTask([this, path]() {
-        alarm_song_ = alarm_ringing && GetDeviceState() == kDeviceStateIdle &&
+        const auto state = GetDeviceState();  // without a router it does not become idle for days
+        alarm_song_ = alarm_ringing && (state == kDeviceStateIdle || state == kDeviceStateStarting ||
+                                        state == kDeviceStateWifiConfiguring) &&
                       notify_player_.Start(path, {}, ++notification_playback_id_, nullptr, nullptr);
         return alarm_song_ ? AskResult::kAsked : AskResult::kBusy;
     }) == AskResult::kAsked;
@@ -2005,8 +2011,8 @@ Application::AskResult Application::LetServerSpeak(const std::string_view& chime
         if (InConversation() || alarm_ringing) {
             return AskResult::kBusy;
         }
+        HoldMusic();  // also a song that is about to start
         if (GetDeviceState() == kDeviceStateNotifying) {
-            HoldMusic();
             StopNotification();
         } else if (GetDeviceState() == kDeviceStateSpeaking) {
             EndAnswer();  // the radio
@@ -2014,6 +2020,8 @@ Application::AskResult Application::LetServerSpeak(const std::string_view& chime
         if (GetDeviceState() != kDeviceStateIdle || !protocol_) {
             return AskResult::kNoServer;
         }
+        voice_began_ = false;
+        aborted_ = false;
         asking_ = true;
         SetDeviceState(kDeviceStateConnecting);
         return AskResult::kAsked;
@@ -2023,6 +2031,9 @@ Application::AskResult Application::LetServerSpeak(const std::string_view& chime
     }
     if (!chime.empty()) {
         PlaySound(chime);
+        for (int i = 0; i < 30 && !audio_service_.IsPlaybackIdle(); i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));  // the server's "start" would cut it
+        }
     }
     result = OpenChannelToAsk(event);
     if (result != AskResult::kAsked) {
@@ -2034,19 +2045,30 @@ Application::AskResult Application::LetServerSpeak(const std::string_view& chime
         long_follow_up_ = true;
         return AskResult::kAsked;
     });
-    // The server takes up to 10 s to make the voice; an old one does not know the event
-    for (int i = 0; i < 150 && GetDeviceState() == kDeviceStateConnecting; i++) {
+    // An old server does not know the event. A new one says "start" at once and takes up to 15 s to make the
+    // voice: only the sound counts, because without it the user has been told nothing
+    for (int i = 0; i < 350 && !voice_began_ && !aborted_; i++) {
+        const auto state = GetDeviceState();
+        if (state != kDeviceStateSpeaking && (state != kDeviceStateConnecting || i >= 150)) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     return InMainTask([this]() {
-        const bool k2 = !asking_.exchange(false);
-        if (GetDeviceState() == kDeviceStateConnecting) {
-            ESP_LOGW(TAG, "The server did not answer the event");
+        const bool put_off = !asking_.exchange(false) || aborted_;  // K2, or "Nexus": now it listens to the user
+        server_failed_ = false;  // the caller has something better to say
+        if (voice_began_) {
+            return AskResult::kAsked;
+        }
+        if (put_off) {
+            return AskResult::kBusy;
+        }
+        if (GetDeviceState() != kDeviceStateIdle) {
+            ESP_LOGW(TAG, "The server did not speak");
             protocol_->CloseAudioChannel();
             SetDeviceState(kDeviceStateIdle);
         }
-        server_failed_ = false;  // the caller has something better to say
-        return k2 ? AskResult::kBusy : GetDeviceState() != kDeviceStateIdle ? AskResult::kAsked : AskResult::kNoServer;
+        return AskResult::kNoServer;
     });
 }
 

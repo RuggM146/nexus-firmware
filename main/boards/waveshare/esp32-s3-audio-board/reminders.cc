@@ -218,10 +218,6 @@ void UpdateReminders(int64_t utc, int offset) {
             }
         }
     }
-    // "Ricordamelo tra dieci minuti": the 5 seconds to say it, and longer if the user is talking
-    for (int i = 0; i < 100 && app.InConversation(); i++) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
 }
 
 // ---- dates
@@ -281,7 +277,10 @@ static std::string AddReminder(const PropertyList& properties) {
     int hour = properties["hour"].value<int>(), minute = properties["minute"].value<int>();
     auto date = properties["date"].value<std::string>();
     if (const int in_minutes = properties["in_minutes"].value<int>(); in_minutes > 0 && days == 0) {
-        const int64_t local = time(nullptr) + in_minutes * 60 + 30;  // to the nearest minute
+        int offset;
+        const int64_t now = ClockNow(offset) - offset * 60;  // true time: summer time may end before then
+        const int64_t utc = now + in_minutes * 60 + 30;      // to the nearest minute
+        const int64_t local = utc + ItalyOffset(utc) * 60;
         hour = local / 3600 % 24;
         minute = local / 60 % 60;
         date = DateIso(local);
