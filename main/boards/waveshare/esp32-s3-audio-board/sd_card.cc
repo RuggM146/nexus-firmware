@@ -2,17 +2,16 @@
 
 #include <algorithm>
 #include <cstring>
-#include <deque>
 #include <mutex>
-#include <random>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <dirent.h>
 #include <sys/stat.h>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
-#include <esp_random.h>
 #include <esp_rom_crc.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
@@ -27,6 +26,7 @@
 #define TAG "SdCard"
 
 static constexpr const char* kMountPoint = "/sdcard";
+static constexpr int kMaxStopMinutes = 600;
 static constexpr const char* kNoCard =
     "La microSD non è inserita (o non è in formato FAT32): dillo all'utente.";
 
@@ -89,19 +89,29 @@ static void AddFolder(const std::string& folder, int depth) {
     closedir(dir);
 }
 
-// With mutex_ held and the card mounted
-static void ReadSongs() {
-    if (!songs_read_) {
-        AddFolder(std::string(kMountPoint) + "/Musica", 0);
-        songs_read_ = true;
-        ESP_LOGI(TAG, "%d songs", (int)std::count(songs_.begin(), songs_.end(), '\n'));
-    }
-}
-
 template <typename Callback>
 static void ForEachSong(Callback callback) {
     for (size_t start = 0, end; (end = songs_.find('\n', start)) != std::string::npos; start = end + 1) {
         callback(std::string_view(songs_).substr(start, end - start));
+    }
+}
+
+// With mutex_ held and the card mounted
+static void ReadSongs() {
+    if (!songs_read_) {
+        AddFolder(std::string(kMountPoint) + "/Musica", 0);
+        // The card gives them in the order they were copied: "02 - ..." can come before "01 - ..."
+        std::vector<std::string_view> paths;
+        ForEachSong([&](std::string_view path) { paths.push_back(path); });
+        std::sort(paths.begin(), paths.end());
+        std::string sorted;
+        sorted.reserve(songs_.size());
+        for (auto path : paths) {
+            sorted.append(path) += '\n';
+        }
+        songs_ = std::move(sorted);
+        songs_read_ = true;
+        ESP_LOGI(TAG, "%d songs", (int)std::count(songs_.begin(), songs_.end(), '\n'));
     }
 }
 
@@ -214,16 +224,45 @@ static std::string_view TitleOf(std::string_view path) {
     return path.substr(0, path.size() - 4);
 }
 
-static ReturnValue Play(const std::string& title, const std::string& artist, const std::string& playlist) {
+std::string SongName(const std::string& path) {
+    if (path.empty()) {
+        return "";
+    }
+    std::string title(TitleOf(path)), folder(FolderOf(path));
+    return folder == "Musica" || title.find(" - ") != std::string::npos ? title : folder + " - " + title;
+}
+
+static constexpr const char* kBadMode = "Scelta non valida: shuffle on o off, repeat off, one o all.";
+
+// "" = as it is; false = not understood
+static bool ReadMode(const std::string& shuffle, const std::string& repeat, Playlist::Mode& mode) {
+    if (!shuffle.empty()) {
+        mode.shuffle = shuffle == "on";
+    }
+    if (!repeat.empty()) {
+        mode.repeat = repeat == "one" ? Playlist::Repeat::kOne
+                    : repeat == "all" ? Playlist::Repeat::kAll : Playlist::Repeat::kOff;
+    }
+    return (shuffle.empty() || shuffle == "on" || shuffle == "off") &&
+           (repeat.empty() || repeat == "one" || repeat == "all" || repeat == "off");
+}
+
+static Result Play(const std::string& title, const std::string& artist, const std::string& playlist,
+                   const Playlist::Mode& mode) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!Mount()) {
-        return std::string(kNoCard);
+        return {false, kNoCard};
     }
     ReadSongs();
     if (songs_.empty()) {
-        return std::string("La microSD c'è, ma nella cartella Musica non ci sono file MP3.");
+        return {false, "La microSD c'è, ma nella cartella Musica non ci sono file MP3."};
     }
-    std::deque<std::string> queue;
+    std::string queue;  // one per line
+    int count = 0;
+    auto add = [&](std::string_view path) {
+        queue.append(path) += '\n';
+        count++;
+    };
     if (!title.empty()) {
         // One song: the closest name, by that artist if the names tell. "Caruso" may be
         // both in the artist's folder and in a playlist: play it once.
@@ -236,7 +275,7 @@ static ReturnValue Play(const std::string& title, const std::string& artist, con
                 }
             });
             if (!best.empty()) {
-                queue.emplace_back(best);
+                add(best);
                 break;
             }
         }
@@ -245,20 +284,69 @@ static ReturnValue Play(const std::string& title, const std::string& artist, con
         // An artist or a playlist, also when the assistant took its name for a title
         ForEachSong([&](std::string_view path) {
             if (Matches(path, artist) && Matches(FolderOf(path), playlist) && Matches(path, title)) {
-                queue.emplace_back(path);
+                add(path);
             }
         });
-        std::shuffle(queue.begin(), queue.end(), std::minstd_rand(esp_random()));
     }
-    if (queue.empty()) {
-        return std::string("Non trovata sulla microSD. Con self.music.list vedi che cosa c'è.");
+    if (count == 0) {
+        return {false, "Non trovata sulla microSD."};
     }
-    std::string reply = "Trovata: " + std::string(FolderOf(queue[0])) + ", " + std::string(TitleOf(queue[0]));
-    if (queue.size() > 1) {
-        reply = std::to_string(queue.size()) + " canzoni in ordine casuale";
+    auto& app = Application::GetInstance();
+    app.PlayMusic(std::move(queue), mode);
+    auto music = app.GetMusicState();
+    return {true, count == 1 ? "Trovata: " + SongName(music.song) + "."
+                             : std::to_string(count) + " canzoni" + (music.shuffle ? " in ordine casuale." : ".")};
+}
+
+Result MusicCommand(const std::string& command, const cJSON* args) {
+    auto text = [args](const char* name) {
+        auto item = cJSON_GetObjectItem(args, name);
+        return cJSON_IsString(item) ? std::string(item->valuestring)
+               : cJSON_IsBool(item) ? std::string(cJSON_IsTrue(item) ? "on" : "off") : std::string();
+    };
+    auto& app = Application::GetInstance();
+    Playlist::Mode mode;
+    if (!ReadMode(text("shuffle"), text("repeat"), mode)) {
+        return {false, kBadMode};
     }
-    Application::GetInstance().PlayMusic(std::move(queue));
-    return reply + ". Parte appena finisci di parlare: rispondi con pochissime parole e senza domande.";
+    if (command == "play") {
+        return Play(text("query"), "", "", mode);
+    }
+    if (command == "mode") {
+        app.SetMusicMode(mode);
+        return {true, "Fatto."};
+    }
+    if (command == "stop") {
+        app.StopMusic();
+        return {true, "Musica fermata."};
+    }
+    using Step = Application::MusicStep;
+    static const std::pair<const char*, Step> kSteps[] = {{"next", Step::kNext}, {"previous", Step::kPrevious},
+                                                          {"pause", Step::kPause}, {"resume", Step::kResume}};
+    for (const auto& [name, step] : kSteps) {
+        if (command != name) {
+            continue;
+        }
+        bool done = app.StepMusic(step);
+        std::string song = SongName(app.GetMusicState().song);
+        if (song.empty()) {
+            return {false, "Non c'è musica della microSD in corso o in pausa."};
+        }
+        if (!done) {
+            return {false, "Non ci sono altre canzoni dopo questa."};
+        }
+        return {true, (step == Step::kPause ? "In pausa: " : "Ora: ") + song + "."};
+    }
+    return {false, "Questa scheda non conosce ancora questo comando."};
+}
+
+Result StopAudioIn(int minutes) {
+    if (minutes < 0 || minutes > kMaxStopMinutes) {
+        return {false, "Minuti non validi: da 0 a 600."};
+    }
+    Application::GetInstance().StopAudioIn(minutes);
+    return {true, minutes == 0 ? "Musica e radio non si spengono più da sole."
+                               : "Musica o radio si spengono tra " + std::to_string(minutes) + " minuti."};
 }
 
 static ReturnValue List() {
@@ -291,18 +379,71 @@ static ReturnValue List() {
     return list.empty() ? std::string("Nella cartella Musica della microSD non ci sono file MP3.") : list;
 }
 
+static constexpr const char* kPlaysAfterwards =
+    " Parte appena finisci di parlare: rispondi con pochissime parole e senza domande.";
+
 void AddSdMusicTools() {
     auto& mcp = McpServer::GetInstance();
     mcp.AddTool("self.music.play",
         "Play the user's own songs from the memory card: \"metti Caruso di Lucio Dalla\", \"metti "
         "Battisti\", \"metti la playlist Relax\". Fill in only what the user said; with nothing "
-        "filled in, all the songs are played in random order. K2 stops the music.",
+        "filled in, all the songs are played. shuffle and repeat as in self.music.mode. K2 stops the music.",
         PropertyList({Property("title", kPropertyTypeString, std::string()),
                       Property("artist", kPropertyTypeString, std::string()),
-                      Property("playlist", kPropertyTypeString, std::string())}),
+                      Property("playlist", kPropertyTypeString, std::string()),
+                      Property("shuffle", kPropertyTypeString, std::string()),
+                      Property("repeat", kPropertyTypeString, std::string())}),
         [](const PropertyList& properties) -> ReturnValue {
-            return Play(properties["title"].value<std::string>(), properties["artist"].value<std::string>(),
-                        properties["playlist"].value<std::string>());
+            auto text = [&](const char* name) { return properties[name].value<std::string>(); };
+            Playlist::Mode mode;
+            if (!ReadMode(text("shuffle"), text("repeat"), mode)) {
+                return std::string(kBadMode);
+            }
+            auto result = Play(text("title"), text("artist"), text("playlist"), mode);
+            return result.text + (result.ok ? kPlaysAfterwards : " Con self.music.list vedi che cosa c'è.");
+        });
+    mcp.AddTool("self.music.mode",
+        "How the songs of the memory card follow each other. shuffle: \"on\" = random order, \"off\". "
+        "repeat: \"one\" = this song again and again, \"all\" = from the start when they are over, "
+        "\"off\". Leave empty what the user did not mention.",
+        PropertyList({Property("shuffle", kPropertyTypeString, std::string()),
+                      Property("repeat", kPropertyTypeString, std::string())}),
+        [](const PropertyList& properties) -> ReturnValue {
+            Playlist::Mode mode;
+            if (!ReadMode(properties["shuffle"].value<std::string>(), properties["repeat"].value<std::string>(),
+                          mode)) {
+                return std::string(kBadMode);
+            }
+            auto& app = Application::GetInstance();
+            app.SetMusicMode(mode);
+            // Asking has interrupted the song
+            return std::string("Fatto.") + (app.StepMusic(Application::MusicStep::kResume) ? kPlaysAfterwards : "");
+        });
+    static constexpr struct {
+        const char *tool, *description;
+    } kTools[] = {
+        {"self.music.next", "The next song of the memory card."},
+        {"self.music.previous", "The song before this one, from the memory card."},
+        {"self.music.pause", "Pause the songs of the memory card: self.music.resume goes on from the same point."},
+        {"self.music.resume",
+         "The songs of the memory card go on. They pause by themselves when the user talks to you: call "
+         "this when they must go on, e.g. after changing the volume of the music."},
+        {"self.music.stop", "Stop the songs of the memory card, also those still to play, and the radio."},
+    };
+    for (const auto& [tool, description] : kTools) {
+        std::string command = tool + strlen("self.music.");
+        mcp.AddTool(tool, description, PropertyList(), [command](const PropertyList&) -> ReturnValue {
+            auto result = MusicCommand(command, nullptr);
+            bool plays = result.ok && command != "pause" && command != "stop";
+            return result.text + (plays ? kPlaysAfterwards : "");
+        });
+    }
+    mcp.AddTool("self.audio.stop_in",
+        "Switch off the songs or the radio by itself after some minutes, e.g. \"spegni la musica tra mezz'ora\". "
+        "0 = no longer.",
+        PropertyList({Property("minutes", kPropertyTypeInteger, 0, kMaxStopMinutes)}),
+        [](const PropertyList& properties) -> ReturnValue {
+            return StopAudioIn(properties["minutes"].value<int>()).text;
         });
     mcp.AddTool("self.music.list",
         "The songs on the memory card, by folder (artist or playlist). Tell the user only the "

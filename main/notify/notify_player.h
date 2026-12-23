@@ -4,6 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -26,12 +27,15 @@ public:
     ~NotifyPlayer();
 
     bool Start(std::string audio_url, std::vector<NotifySubtitle> subtitles, uint32_t playback_id,
-               SubtitleCallback subtitle_callback, FinishedCallback finished_callback);
+               SubtitleCallback subtitle_callback, FinishedCallback finished_callback,
+               size_t song_start = 0);
     void Stop();
     void OnPlaybackProgress(uint32_t playback_id, uint32_t media_position_ms);
     void OnPlaybackDrained();
     bool IsActive(uint32_t playback_id = 0) const;
     bool IsBusy() const;
+    // How far the last song of the memory card has gone, in bytes: as `song_start`, it goes on from there
+    size_t song_position() const { return song_position_; }
 
 private:
     AudioService& audio_service_;
@@ -43,6 +47,7 @@ private:
     FinishedCallback finished_callback_;
     TaskHandle_t task_handle_ = nullptr;
     uint32_t playback_id_ = 0;
+    std::atomic<size_t> song_position_ = 0;
     uint32_t last_playback_position_ms_ = 0;
     uint32_t underrun_count_ = 0;
     size_t next_subtitle_index_ = 0;

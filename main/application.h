@@ -20,6 +20,7 @@
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "notify/notify_player.h"
+#include "notify/playlist.h"
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -127,8 +128,28 @@ public:
     // The same without waiting: PlaySound blocks its caller until the last second of the sound.
     // Only for Lang::Sounds: the view must outlive the call.
     void PlaySoundAside(const std::string_view& sound);
-    // Plays these songs, one after the other, as soon as the answer has been spoken
-    void PlayMusic(std::deque<std::string> songs);
+
+    // ---- The songs of the memory card, from any task. They start as soon as the board is idle: an
+    // answer is spoken to the end first.
+    // `songs`: their paths, each with a '\n' after it
+    void PlayMusic(std::string songs, const Playlist::Mode& mode);
+    void SetMusicMode(const Playlist::Mode& mode);
+    enum class MusicStep { kNext, kPrevious, kPause, kResume };
+    // false = no music, or no song after this one
+    bool StepMusic(MusicStep step);
+    // The radio too. The user's wish: it also cancels StopAudioIn
+    void StopMusic();
+    // Switches off the songs and the radio after these minutes, 0 = never
+    void StopAudioIn(int minutes);
+    struct MusicState {
+        bool playing, paused, shuffle;
+        Playlist::Repeat repeat;
+        std::string song;  // its path
+        int index, count;  // from 1
+        int stop_in_min;
+    };
+    MusicState GetMusicState();
+
     // Ends the music, the answer or the conversation: sounds are not mixed
     void MakeRoomForAlarm();
     // K2, the wake word or the panel: silence at once
@@ -162,10 +183,20 @@ private:
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     // Nexus follow-up: after a reply, listen this long for an answer, then go idle
     esp_timer_handle_t follow_up_timer_ = nullptr;
-    std::deque<std::string> music_queue_;  // songs still to play, from the memory card
     int follow_up_ms_ = 0;  // after a reply: listening window for an answer, 0 = none
     void StartFollowUpWindow();
-    void PlayNextSong();
+    std::mutex music_mutex_;  // for the three below
+    Playlist music_{esp_random};
+    bool music_paused_ = false;  // by the user, or by what interrupted it: until kResume, kNext or kPrevious
+    bool new_song_ = false;      // the one in the list has not started yet, or it goes on from where it was
+    bool song_playing_ = false;  // only in the main task, like the functions below
+    std::atomic<bool> radio_on_ = false;  // the answer being spoken is a radio or a podcast
+    std::atomic<int64_t> stop_audio_at_ = 0;
+    bool MusicIsWaiting();
+    void HoldMusic();
+    void PlaySong();
+    void EndSongOrRadio();
+    void EndAnswer();
     bool last_reply_is_question_ = false;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
@@ -213,7 +244,7 @@ private:
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
-    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles, size_t song_start = 0);
     void StopNotification();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
 

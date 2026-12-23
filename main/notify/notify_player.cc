@@ -33,7 +33,7 @@ NotifyPlayer::~NotifyPlayer() { Stop(); }
 
 bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subtitles,
                          uint32_t playback_id, SubtitleCallback subtitle_callback,
-                         FinishedCallback finished_callback) {
+                         FinishedCallback finished_callback, size_t song_start) {
     if (playback_id == 0 || !IsSupportedUrl(audio_url)) {
         return false;
     }
@@ -54,6 +54,7 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         subtitle_callback_ = std::move(subtitle_callback);
         finished_callback_ = std::move(finished_callback);
         playback_id_ = playback_id;
+        song_position_ = song_start;
         last_playback_position_ms_ = 0;
         underrun_count_ = 0;
         next_subtitle_index_ = 0;
@@ -189,12 +190,16 @@ bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
     } else {
         rewind(file);
     }
+    if (song_position_ > ftell(file)) {
+        fseek(file, song_position_, SEEK_SET);  // the decoder finds the next frame by itself
+    }
 
     static const bool registered = esp_mp3_dec_register() == ESP_AUDIO_ERR_OK;
     esp_audio_simple_dec_cfg_t decoder_cfg = {};
     decoder_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
     esp_audio_simple_dec_handle_t decoder = nullptr;
     esp_ae_rate_cvt_handle_t resampler = nullptr;
+    uint32_t resampler_rate = 0;
     const uint32_t output_rate = Board::GetInstance().GetAudioCodec()->output_sample_rate();
     std::vector<uint8_t> input(4096), decoded(8192);
     std::vector<int16_t> pcm;  // mono, at the codec's rate
@@ -211,8 +216,12 @@ bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
         pcm = {};
         heard = true;
     };
-    size_t size;
-    while (playing && !IsCancelled(playback_id) && (size = fread(input.data(), 1, input.size(), file)) > 0) {
+    while (playing && !IsCancelled(playback_id)) {
+        song_position_ = ftell(file);
+        size_t size = fread(input.data(), 1, input.size(), file);
+        if (size == 0) {
+            break;
+        }
         esp_audio_simple_dec_raw_t raw = {};
         raw.buffer = input.data();
         raw.len = size;
@@ -247,8 +256,13 @@ bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
             if (info.sample_rate == output_rate) {
                 pcm.insert(pcm.end(), samples, samples + count);
             } else {
-                // shortcut: one rate for the whole song, as in every normal MP3
+                // One rate for the whole song, but the first frame after a jump may be misread
+                if (resampler != nullptr && info.sample_rate != resampler_rate) {
+                    esp_ae_rate_cvt_close(resampler);
+                    resampler = nullptr;
+                }
                 if (resampler == nullptr) {
+                    resampler_rate = info.sample_rate;
                     esp_ae_rate_cvt_cfg_t cfg = {};
                     cfg.src_rate = info.sample_rate;
                     cfg.dest_rate = output_rate;

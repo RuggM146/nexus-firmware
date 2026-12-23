@@ -266,7 +266,7 @@ void Application::Run() {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
             }
-            PlayNextSong();
+            PlaySong();
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
@@ -338,6 +338,11 @@ void Application::Run() {
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
             CheckServerIsAlive();
+            if (stop_audio_at_ != 0 && esp_timer_get_time() >= stop_audio_at_) {
+                ESP_LOGI(TAG, "The time set for the music is over");
+                StopMusic();
+            }
+            PlaySong();  // if something was in the way before
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -728,7 +733,7 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop || !music_queue_.empty() ||
+                        if (listening_mode_ == kListeningModeManualStop || MusicIsWaiting() ||
                             audio_service_.IsMicrophoneOff()) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
@@ -787,6 +792,11 @@ void Application::InitializeProtocol() {
             auto payload = cJSON_GetObjectItem(root, "payload");
             if (cJSON_IsObject(payload)) {
                 McpServer::GetInstance().ParseMessage(payload);
+            }
+        } else if (strcmp(type->valuestring, "nexus") == 0) {
+            auto event = cJSON_GetObjectItem(root, "event");
+            if (cJSON_IsString(event) && strcmp(event->valuestring, "music") == 0) {
+                radio_on_ = cJSON_IsTrue(cJSON_GetObjectItem(root, "on"));
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
@@ -910,7 +920,8 @@ void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
-        music_queue_.clear();
+        HoldMusic();
+        stop_audio_at_ = 0;
         StopNotification();
         return;
     }
@@ -949,6 +960,9 @@ void Application::HandleToggleChatEvent() {
         }
         SetListeningMode(mode);
     } else if (state == kDeviceStateSpeaking && !aborted_) {
+        if (radio_on_) {
+            stop_audio_at_ = 0;
+        }
         AbortSpeaking(kAbortReasonNone);
         audio_service_.ResetDecoder();
         silent_seconds_ = 0;  // the server has 3 s to say that it stopped, see CheckServerIsAlive
@@ -1059,7 +1073,7 @@ void Application::HandleWakeWordDetectedEvent() {
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
-        music_queue_.clear();
+        HoldMusic();
         StopNotification();
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
@@ -1157,6 +1171,9 @@ void Application::HandleStateChangedEvent() {
     if (new_state != kDeviceStateListening) {
         follow_up_ms_ = 0;
     }
+    if (new_state != kDeviceStateSpeaking) {
+        radio_on_ = false;
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1180,7 +1197,7 @@ void Application::HandleStateChangedEvent() {
             if (server_failed_.exchange(false)) {
                 ReportServerFailure();
             }
-            PlayNextSong();
+            PlaySong();
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1370,7 +1387,8 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
-void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                                    size_t song_start) {
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
@@ -1389,13 +1407,14 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         return;
     }
+    song_playing_ = audio_url[0] == '/';
 
     audio_service_.ResetDecoder();
     uint32_t playback_id = ++notification_playback_id_;
     if (playback_id == 0) {
         playback_id = ++notification_playback_id_;
     }
-    if (audio_url[0] != '/') {  // no beep before each song
+    if (!song_playing_) {  // no beep before each song
         audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
     }
 
@@ -1410,28 +1429,116 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         },
         [this](uint32_t id, bool success) {
             Schedule([this, id, success]() { HandleNotificationFinished(id, success); });
-        });
+        },
+        song_start);
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
-        StopNotification();
+        HandleNotificationFinished(playback_id, false);
     }
 }
 
-void Application::PlayMusic(std::deque<std::string> songs) {
-    Schedule([this, songs = std::move(songs)]() mutable { music_queue_ = std::move(songs); });
+void Application::PlayMusic(std::string songs, const Playlist::Mode& mode) {
+    {
+        std::lock_guard<std::mutex> lock(music_mutex_);
+        music_.Set(std::move(songs), mode);
+        new_song_ = true;
+        music_paused_ = false;
+    }
+    Schedule([this]() {
+        EndSongOrRadio();
+        PlaySong();
+    });
+}
+
+void Application::SetMusicMode(const Playlist::Mode& mode) {
+    std::lock_guard<std::mutex> lock(music_mutex_);
+    music_.SetMode(mode);
+}
+
+bool Application::StepMusic(MusicStep step) {
+    {
+        std::lock_guard<std::mutex> lock(music_mutex_);
+        if (music_.empty() || (step == MusicStep::kNext && !music_.Next())) {
+            return false;
+        }
+        if (step == MusicStep::kPrevious) {
+            music_.Previous();
+        }
+        if (step == MusicStep::kResume && !music_paused_) {
+            return true;
+        }
+        new_song_ = new_song_ || step == MusicStep::kNext || step == MusicStep::kPrevious;
+        music_paused_ = step == MusicStep::kPause;
+    }
+    Schedule([this]() {
+        EndSongOrRadio();
+        PlaySong();
+    });
+    return true;
+}
+
+void Application::StopMusic() {
+    stop_audio_at_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(music_mutex_);
+        music_.Clear();
+    }
+    Schedule([this]() { EndSongOrRadio(); });
+}
+
+void Application::StopAudioIn(int minutes) {
+    stop_audio_at_ = minutes == 0 ? 0 : esp_timer_get_time() + minutes * 60 * 1000000LL;
+}
+
+Application::MusicState Application::GetMusicState() {
+    int64_t left = stop_audio_at_ == 0 ? 0 : std::max<int64_t>(stop_audio_at_ - esp_timer_get_time(), 1);
+    std::lock_guard<std::mutex> lock(music_mutex_);
+    bool any = !music_.empty();
+    return {.playing = any && !music_paused_,
+            .paused = any && music_paused_,
+            .shuffle = music_.shuffle(),
+            .repeat = music_.repeat(),
+            .song = music_.Current(),
+            .index = any ? (int)music_.position() + 1 : 0,
+            .count = (int)music_.size(),
+            .stop_in_min = (int)((left + 59999999) / 60000000)};
+}
+
+bool Application::MusicIsWaiting() {
+    std::lock_guard<std::mutex> lock(music_mutex_);
+    return !music_.empty() && !music_paused_;
+}
+
+// Something else needs the speaker: the song keeps its place in the list, until the user resumes it
+void Application::HoldMusic() {
+    std::lock_guard<std::mutex> lock(music_mutex_);
+    music_paused_ = true;
+}
+
+// Not an answer: that one is spoken to the end
+void Application::EndSongOrRadio() {
+    if (song_playing_) {
+        StopNotification();
+    } else if (radio_on_ && GetDeviceState() == kDeviceStateSpeaking) {
+        EndAnswer();
+    }
+}
+
+void Application::EndAnswer() {
+    AbortSpeaking(kAbortReasonNone);
+    audio_service_.ResetDecoder();
+    SetDeviceState(kDeviceStateIdle);
 }
 
 void Application::MakeRoomForAlarm() {
     Schedule([this]() {
-        music_queue_.clear();
+        HoldMusic();
         auto state = GetDeviceState();
         if (state == kDeviceStateNotifying) {
             StopNotification();
         } else if (state == kDeviceStateSpeaking) {
-            AbortSpeaking(kAbortReasonNone);
-            audio_service_.ResetDecoder();
-            SetDeviceState(kDeviceStateIdle);
+            EndAnswer();
         } else if (state == kDeviceStateConnecting || state == kDeviceStateListening) {
             // It would listen to the alarm, and an answer on its way would end the ring
             if (protocol_) {
@@ -1442,18 +1549,34 @@ void Application::MakeRoomForAlarm() {
     });
 }
 
-void Application::PlayNextSong() {
+void Application::PlaySong() {
     // Not before the last words of the answer have been heard
-    if (music_queue_.empty() || GetDeviceState() != kDeviceStateIdle ||
+    if (!MusicIsWaiting() || GetDeviceState() != kDeviceStateIdle || alarm_ringing ||
         !audio_service_.IsPlaybackIdle()) {
         return;
     }
-    std::string song = std::move(music_queue_.front());
-    music_queue_.pop_front();
-    StartNotification(std::move(song), {});
+    // The song before this one, stopped a moment ago, may still be closing its file
+    for (int i = 0; i < 20 && notify_player_.IsBusy(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (notify_player_.IsBusy()) {
+        return;  // it is tried again every second
+    }
+    std::string song;
+    size_t start;
+    {
+        std::lock_guard<std::mutex> lock(music_mutex_);
+        song = music_.Current();
+        start = new_song_ ? 0 : notify_player_.song_position();
+        new_song_ = false;
+    }
+    if (!song.empty()) {
+        StartNotification(std::move(song), {}, start);
+    }
 }
 
 void Application::StopNotification() {
+    song_playing_ = false;
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
@@ -1470,7 +1593,15 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
+    bool song = song_playing_;
     StopNotification();
+    std::lock_guard<std::mutex> lock(music_mutex_);
+    if (song && !new_song_) {  // or the user has just chosen another one
+        if (!music_.SongEnded(success)) {
+            music_.Clear();
+        }
+        new_song_ = true;
+    }
 }
 
 void Application::Schedule(std::function<void()>&& callback) {

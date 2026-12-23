@@ -4,9 +4,11 @@
 #undef NDEBUG
 #include "../alarm_rules.h"
 #include "../two_copies.h"
+#include "../../../../notify/playlist.h"
 
 #include <cassert>
 #include <cstdio>
+#include <set>
 #include <vector>
 
 // A flash that loses power after a given number of bytes erased or written
@@ -107,8 +109,78 @@ static void TestAlarms() {
     assert(DaysText(3) == "lun,mar" && DaysText(127) == "tutti i giorni" && DaysText(0) == "una volta");
 }
 
+static uint32_t NextSeed() {
+    static uint32_t seed = 0;
+    return ++seed;
+}
+
+static void TestPlaylist() {
+    using Repeat = Playlist::Repeat;
+    Playlist list(NextSeed);
+    assert(list.empty() && list.Current().empty() && !list.Next() && !list.SongEnded(true));
+    list.Previous();
+    list.SetMode({true, {}});  // nothing is playing: for the next time
+
+    // In order, to the end
+    list.Set("a\nb\nc\n", {false, {}});
+    assert(list.size() == 3 && list.Current() == "a");
+    assert(list.Next() && list.Current() == "b" && list.SongEnded(true) && list.Current() == "c");
+    assert(!list.Next() && list.Current() == "c" && !list.SongEnded(true));  // the last one goes on
+    list.Previous();
+    list.Previous();
+    list.Previous();
+    assert(list.Current() == "a");
+
+    // One: it comes back when it ends, not when the user wants the next. All: round and round
+    list.SetMode({{}, Repeat::kOne});
+    assert(list.SongEnded(true) && list.Current() == "a" && list.Next() && list.Current() == "b");
+    list.SetMode({{}, Repeat::kAll});
+    assert(list.Next() && list.Next() && list.Current() == "a");
+    list.Previous();
+    assert(list.Current() == "c");
+    list.SetMode({{}, Repeat::kOne});
+    list.Set("a\nb\nc\n", {});
+    assert(list.repeat() == Repeat::kOff && !list.shuffle());
+
+    // The order changes around the song that is playing, and every song is there once
+    std::string songs;
+    for (int i = 100; i < 300; i++) {
+        songs += "/sdcard/Musica/" + std::to_string(i) + ".mp3\n";
+    }
+    list.Set(songs, {false, Repeat::kAll});
+    for (int i = 0; i < 50; i++) {
+        list.Next();
+    }
+    std::string current = list.Current();
+    assert(current == "/sdcard/Musica/150.mp3");
+    list.SetMode({true, {}});
+    assert(list.Current() == current && list.position() == 0);
+    std::set<std::string> heard;
+    std::string last;
+    for (int i = 0; i < 200; i++) {
+        last = list.Current();
+        heard.insert(last);
+        list.SongEnded(true);
+    }
+    assert(heard.size() == 200 && list.position() == 0 && list.Current() != last);
+    list.SetMode({false, {}});
+    current = list.Current();
+    list.Next();
+    assert(std::stoi(list.Current().substr(15)) == (std::stoi(current.substr(15)) - 99) % 200 + 100);
+
+    // A damaged song is skipped, a missing card ends the music even when it repeats
+    assert(list.SongEnded(false) && list.SongEnded(true));
+    for (int i = 0; i < 4; i++) {
+        assert(list.SongEnded(false));
+    }
+    assert(!list.SongEnded(false));
+    list.Set("a\n", {{}, Repeat::kOne});
+    assert(list.SongEnded(true) && !list.SongEnded(false));
+}
+
 int main() {
     TestTwoCopies();
     TestAlarms();
+    TestPlaylist();
     puts("ok");
 }

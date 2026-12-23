@@ -1,6 +1,7 @@
 #include "board_sync.h"
 
 #include <algorithm>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <vector>
@@ -97,14 +98,16 @@ static std::string Request(bool with_doc, uint32_t rev) {
     cJSON_AddNumberToObject(sd, "free_mb", card.free_mb);
     cJSON_AddNumberToObject(sd, "total_mb", card.total_mb);
     auto music = cJSON_AddObjectToObject(state, "music");
-    cJSON_AddBoolToObject(music, "playing", app.GetDeviceState() == kDeviceStateNotifying);
-    cJSON_AddBoolToObject(music, "paused", false);
-    cJSON_AddStringToObject(music, "title", "");
-    cJSON_AddNumberToObject(music, "index", 0);
-    cJSON_AddNumberToObject(music, "count", 0);
-    cJSON_AddBoolToObject(music, "shuffle", false);
-    cJSON_AddStringToObject(music, "repeat", "off");
-    cJSON_AddNumberToObject(state, "stop_in_min", 0);
+    const auto songs = app.GetMusicState();
+    cJSON_AddBoolToObject(music, "playing", songs.playing);
+    cJSON_AddBoolToObject(music, "paused", songs.paused);
+    cJSON_AddStringToObject(music, "title", SongName(songs.song).c_str());
+    cJSON_AddNumberToObject(music, "index", songs.index);
+    cJSON_AddNumberToObject(music, "count", songs.count);
+    cJSON_AddBoolToObject(music, "shuffle", songs.shuffle);
+    cJSON_AddStringToObject(music, "repeat", songs.repeat == Playlist::Repeat::kOne   ? "one"
+                                             : songs.repeat == Playlist::Repeat::kAll ? "all" : "off");
+    cJSON_AddNumberToObject(state, "stop_in_min", songs.stop_in_min);
     cJSON_AddNumberToObject(state, "rssi", WifiManager::GetInstance().GetRssi());
     cJSON_AddBoolToObject(state, "ringing", Application::alarm_ringing);
 
@@ -151,6 +154,11 @@ static Result Execute(const std::string& command, const cJSON* args) {
         }
         Board::GetInstance().GetAudioCodec()->SetOutputVolume(std::clamp(volume->valueint, 0, 100));
         return {true, ""};
+    } else if (command.starts_with("music.")) {
+        return MusicCommand(command.substr(strlen("music.")), args);
+    } else if (command == "audio.stop_in") {
+        auto minutes = cJSON_GetObjectItem(args, "minutes");
+        return StopAudioIn(cJSON_IsNumber(minutes) ? minutes->valueint : -1);
     } else if (command == "alarm.stop") {
         Application::GetInstance().StopAlarm();
         return {true, ""};
