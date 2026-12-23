@@ -1,5 +1,4 @@
 #include "custom_wake_word.h"
-#include "application.h"
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
@@ -241,7 +240,6 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         input_buffer_.clear();
         if (said) {
             running_ = false;
-            Application::alarm_ringing = false;  // even if the connection then fails at once
             last_detected_wake_word_ = commands_[0].text;
             if (wake_word_detected_callback_) {
                 wake_word_detected_callback_(last_detected_wake_word_);

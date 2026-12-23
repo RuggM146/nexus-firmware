@@ -1036,10 +1036,13 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
-    if (alarm_ringing && alarm_asks) {
-        StopAlarm();  // the question comes next, no need to call twice
-        audio_service_.EnableWakeWordDetection(true);  // it stopped itself
-        return;
+    if (alarm_ringing) {
+        bool question_next = alarm_asks;
+        StopAlarm();  // even if the connection then fails at once
+        if (question_next) {
+            audio_service_.EnableWakeWordDetection(true);  // it stopped itself
+            return;
+        }
     }
     if (!protocol_) {
         ReportServerFailure();
