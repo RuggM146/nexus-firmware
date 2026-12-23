@@ -147,21 +147,24 @@ Result DeleteAlarm(int id) {
 
 // ---- ringing
 
-// Loud or soft for a while, without losing what the user chose with the keys meanwhile
+// Loud or soft for a while. With `keep_keys` a volume chosen with the keys meanwhile stays: not after
+// an alarm, or softening the ring would leave Nexus at 90 for good
 class VolumeForNow {
 public:
-    explicit VolumeForNow(int volume) : saved_(Codec()->output_volume()), now_(volume) {
+    VolumeForNow(int volume, bool keep_keys)
+        : saved_(Codec()->output_volume()), now_(volume), keep_keys_(keep_keys) {
         Codec()->SetOutputVolume(volume);
         Settings("audio", true).SetInt("output_volume", saved_);  // if the power goes
     }
     ~VolumeForNow() {
-        if (Codec()->output_volume() == now_) {
+        if (!keep_keys_ || Codec()->output_volume() == now_) {
             Codec()->SetOutputVolume(saved_);
         }
     }
 
 private:
     int saved_, now_;
+    bool keep_keys_;
     static AudioCodec* Codec() { return Board::GetInstance().GetAudioCodec(); }
 };
 
@@ -176,7 +179,7 @@ static void Ring(const std::string& sound, int volume, bool ask) {
     vTaskDelay(pdMS_TO_TICKS(100));  // the change of state repaints the LEDs and empties the sounds
     auto led = static_cast<CircularStrip*>(Board::GetInstance().GetLed());
     led->Blink({255, 80, 0}, 300);
-    VolumeForNow loud(volume);
+    VolumeForNow loud(volume, false);
     // So loud, the alarm overloaded the microphone and "Nexus" was not heard over it
     auto codec = Board::GetInstance().GetAudioCodec();
     codec->SetInputGain(AUDIO_INPUT_GAIN - 18);
@@ -244,7 +247,7 @@ static void WaitForSilence() {
 
 static void AskForTheMorning() {
     auto& app = Application::GetInstance();
-    VolumeForNow moderate(std::min(Board::GetInstance().GetAudioCodec()->output_volume(), kMorningVolume));
+    VolumeForNow moderate(std::min(Board::GetInstance().GetAudioCodec()->output_volume(), kMorningVolume), true);
     if (app.GetAudioService().IsMicrophoneOff()) {
         SayTime();  // it could not hear the answer
         WaitForSilence();
