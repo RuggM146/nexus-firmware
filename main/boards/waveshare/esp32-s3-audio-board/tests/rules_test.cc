@@ -6,6 +6,7 @@
 #include "../board_doc.h"
 #include "../two_copies.h"
 #include "../../../../cjson_utils.h"
+#include "../../../../nexus_rules.h"
 #include "../../../../notify/playlist.h"
 #include "../../../../notify/sleep_sound.h"
 #include "../../../../update_rules.h"
@@ -541,6 +542,20 @@ static void TestUpdates() {
     assert(!HasRunEnough(600 * minute, false));
 }
 
+static void TestVolume() {
+    assert(WantedVolume(40, 55, 0) == 55 && WantedVolume(40, 0, 0) == 0);  // a level
+    assert(WantedVolume(40, -1, 10) == 50 && WantedVolume(40, -1, -15) == 25);
+    assert(WantedVolume(95, -1, 10) == 100 && WantedVolume(5, -1, -10) == 0);
+    assert(WantedVolume(40, -1, 0) == -1);  // nothing said
+    assert(WantedVolume(40, 55, 10) == -1 && WantedVolume(40, 0, 10) == -1);  // both: never silent by mistake
+}
+
+static void TestNewServer() {
+    const std::string old = "https://old.example.com/xiaozhi/ota/", home = "https://new.example.com/xiaozhi/ota/";
+    assert(IsNewServer(home, old) && !IsNewServer(home, home));
+    assert(!IsNewServer("", old) && !IsNewServer("http://new.example.com/xiaozhi/ota/", old));
+}
+
 static void TestGradualAlarm() {
     assert(DawnLevel(kDawnSeconds + 5) == 0 && DawnLevel(kDawnSeconds) == 0 && DawnLevel(0) == 255);
     assert(DawnLevel(-3) == 255 && DawnLevel(kDawnSeconds / 2) == 63);
@@ -874,6 +889,8 @@ int main() {
     TestReminders();
     TestReminderTries();
     TestUpdates();
+    TestVolume();
+    TestNewServer();
     TestGradualAlarm();
     TestGift();
     TestPlaylist();

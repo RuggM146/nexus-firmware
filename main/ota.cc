@@ -2,6 +2,7 @@
 #include "assets/lang_config.h"
 #include "board_key.h"
 #include "cjson_utils.h"
+#include "nexus_rules.h"
 #include "protocols/protocol.h"
 #include "settings.h"
 #include "ssid_manager.h"
@@ -106,7 +107,7 @@ std::string Ota::GetCheckVersionUrl() {
     return url;
 }
 
-std::unique_ptr<Http> Ota::SetupHttp() {
+std::unique_ptr<Http> Ota::SetupHttp(const std::string& url) {
     auto& board = Board::GetInstance();
     auto network = board.GetNetwork();
     auto http = network->CreateHttp(0);
@@ -118,7 +119,7 @@ std::unique_ptr<Http> Ota::SetupHttp() {
         http->SetHeader("Serial-Number", serial_number_.c_str());
         ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(), serial_number_.c_str());
     }
-    if (auto key = BoardKeyFor(GetCheckVersionUrl()); !key.empty()) {
+    if (auto key = BoardKeyFor(url); !key.empty()) {
         http->SetHeader("X-Nexus-Key", key);
     }
     http->SetHeader("User-Agent", user_agent);
@@ -130,6 +131,37 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 
 // Device-facing OTA contract: docs/ota.md.
 NetworkResult<> Ota::CheckVersion() {
+    auto answer = Ask(GetCheckVersionUrl());
+    if (!answer) {
+        // It may be gone for good, before it could say where: the address built in is tried, if it is another
+        new_server_ = IsNewServer(CONFIG_OTA_URL, GetCheckVersionUrl()) ? CONFIG_OTA_URL : "";
+        return std::unexpected(answer.error());
+    }
+    Apply(answer->get());
+    return {};
+}
+
+bool Ota::NewServerAnswers() {
+    if (new_server_.empty()) {
+        return false;
+    }
+    auto answer = Ask(new_server_);
+    // Only a server that knows this board sends "nexus"
+    if (!answer || !cJSON_IsObject(cJSON_GetObjectItem(answer->get(), "nexus"))) {
+        ESP_LOGW(TAG, "The new server is not ready: %s", new_server_.c_str());
+        return false;
+    }
+    new_server_answer_ = std::move(*answer);
+    return true;
+}
+
+void Ota::MoveToNewServer() {
+    ESP_LOGW(TAG, "The server is now %s", new_server_.c_str());
+    Settings("wifi", true).SetString("ota_url", new_server_);
+    Apply(new_server_answer_.get());
+}
+
+NetworkResult<CJsonUniquePtr> Ota::Ask(const std::string& url) {
     auto& board = Board::GetInstance();
     auto app_desc = esp_app_get_description();
 
@@ -137,13 +169,12 @@ NetworkResult<> Ota::CheckVersion() {
     current_version_ = app_desc->version;
     ESP_LOGI(TAG, "Current version: %s", current_version_.c_str());
 
-    std::string url = GetCheckVersionUrl();
     if (url.empty() || !IsValidUrl(url)) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
     }
 
-    auto http = SetupHttp();
+    auto http = SetupHttp(url);
 
     std::string data = board.GetSystemInfoJson();
     const auto root_start = data.find_first_not_of(" \r\n\t");
@@ -173,7 +204,7 @@ NetworkResult<> Ota::CheckVersion() {
 
     if (auto opened = http->Open(method, url); !opened) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return opened;
+        return std::unexpected(opened.error());
     }
 
     auto status_code = http->GetStatusCode();
@@ -189,16 +220,18 @@ NetworkResult<> Ota::CheckVersion() {
     data = http->ReadAll();
     http->Close();
 
-    // Response: { "firmware": { "version": "1.0.0", "url": "http://" } }
-    // Parse the JSON response and check if the version is newer
-    // If it is, set has_new_version_ to true and store the new version and URL
-    
-    cJSON *root = cJSON_Parse(data.c_str());
-    if (root == NULL) {
+    CJsonUniquePtr root(cJSON_Parse(data.c_str()));
+    if (root == nullptr) {
         ESP_LOGE(TAG, "Failed to parse JSON response");
         return std::unexpected(NetworkError::ProtocolError());
     }
+    return root;
+}
 
+// Response: { "firmware": { "version": "1.0.0", "url": "http://" } }
+// Check if the version is newer
+// If it is, set has_new_version_ to true and store the new version and URL
+void Ota::Apply(cJSON* root) {
     has_activation_code_ = false;
     has_activation_challenge_ = false;
     cJSON *activation = cJSON_GetObjectItem(root, "activation");
@@ -285,7 +318,7 @@ NetworkResult<> Ota::CheckVersion() {
             
             tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
-            board.SetClock(tv, offset);
+            Board::GetInstance().SetClock(tv, offset);
             has_server_time_ = true;
         }
     } else {
@@ -329,9 +362,6 @@ NetworkResult<> Ota::CheckVersion() {
     if (cJSON_IsObject(nexus)) {
         ApplyNexusSettings(nexus);
     }
-
-    cJSON_Delete(root);
-    return {};
 }
 
 static UpdateNotes ReadUpdateNotes() {
@@ -648,7 +678,7 @@ esp_err_t Ota::Activate() {
         url += "activate";
     }
 
-    auto http = SetupHttp();
+    auto http = SetupHttp(url);
 
     std::string data = GetActivationPayload();
     http->SetContent(std::move(data));
@@ -713,4 +743,7 @@ void Ota::ApplyNexusSettings(cJSON* nexus) {
             ESP_LOGI(TAG, "Wi-Fi network added from the console: %s", ssid->valuestring);
         }
     }
+    cJSON* server = cJSON_GetObjectItem(nexus, "server");
+    const std::string address = cJSON_IsString(server) ? server->valuestring : "";
+    new_server_ = IsValidUrl(address) && IsNewServer(address, GetCheckVersionUrl()) ? address : "";
 }

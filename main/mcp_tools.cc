@@ -14,6 +14,7 @@
 #include "lvgl_image.h"
 #include "lvgl_theme.h"
 #include "mcp_server.h"
+#include "nexus_rules.h"
 #include "settings.h"
 #include "web_search_format.h"
 
@@ -246,21 +247,28 @@ void McpServer::AddCommonTools() {
             "the audio speaker?)\n"
             "2. Answering why the device rebooted or restarted - whether it was powered on, "
             "reset by its button, or crashed. This is about the device, not about the "
-            "conversation.\n"
-            "3. As the first step to control the device (e.g. turn up / down the volume of the "
-            "audio speaker, etc.)",
+            "conversation.",
             PropertyList(), [&board](const PropertyList& properties) -> ReturnValue {
                 return board.GetDeviceStatusJson();
             });
 
     AddTool("self.audio_speaker.set_volume",
-            "Set the volume of the audio speaker. If the current volume is unknown, you must call "
-            "`self.get_device_status` tool first and then call this tool.",
-            PropertyList({Property("volume", kPropertyTypeInteger, 0, 100)}),
-            [&board](const PropertyList& properties) -> ReturnValue {
+            "Set the volume of the audio speaker, in one call: the current volume is not needed. "
+            "Give only one of the two: `volume` for a level the user said, `change` to raise (above "
+            "0) or lower (below 0) it, by 10 if the user did not say how much. The new volume has "
+            "then already been said aloud: do not repeat it.",
+            PropertyList({Property("volume", kPropertyTypeInteger, -1, -1, 100),
+                          Property("change", kPropertyTypeInteger, 0, -100, 100)}),
+            [&board](const PropertyList& properties) -> ToolResult {
                 auto codec = board.GetAudioCodec();
-                codec->SetOutputVolume(properties["volume"].value<int>());
-                return true;
+                const int volume = WantedVolume(codec->output_volume(), properties["volume"].value<int>(),
+                                                properties["change"].value<int>());
+                if (volume < 0) {
+                    return std::unexpected("Give either volume (0 to 100) or change (-100 to 100, not 0)");
+                }
+                codec->SetOutputVolume(volume);
+                // "RECORD": the server says the sentence without asking the model again
+                return "{\"action\":\"RECORD\",\"response\":\"Volume a " + std::to_string(volume) + ".\"}";
             });
 
     auto backlight = board.GetBacklight();

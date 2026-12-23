@@ -17,6 +17,6 @@ CONFIG_SR_MN_EN_MULTINET7_QUANT=y
 # Resume the secure session with the server (main/fast_connect.cc)
 CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 # Used when the board has no address of its own: never somebody else's server
-CONFIG_OTA_URL="https://xiaozhi-server-icnq.onrender.com/xiaozhi/ota/"
+CONFIG_OTA_URL="https://nexus-assistente-16fn.onrender.com/xiaozhi/ota/"
 # The router gives the addresses: asking the network whether the new one is free took 1 s at every connection
 CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y

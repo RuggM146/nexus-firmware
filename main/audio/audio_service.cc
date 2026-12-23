@@ -624,12 +624,16 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     const uint32_t generation = playback_generation_;
-    if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
+    // While a sound waits for room the voice has the shorter limit too, or it would take every place for ever
+    if (audio_decode_queue_.size() >=
+        (wait || sounds_waiting_ > 0 ? MAX_DECODE_PACKETS_IN_QUEUE : MAX_VOICE_PACKETS_IN_QUEUE)) {
         if (wait) {
+            ++sounds_waiting_;
             audio_queue_cv_.wait(lock, [this, generation]() {
                 return service_stopped_.load() || generation != playback_generation_ ||
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
+            --sounds_waiting_;
         } else {
             return false;
         }
@@ -641,6 +645,11 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
     return true;
+}
+
+int AudioService::QueuedVoiceMs() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return audio_decode_queue_.size() * OPUS_FRAME_DURATION_MS;
 }
 
 bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t playback_id) {

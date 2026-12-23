@@ -570,7 +570,11 @@ void Application::CheckNewVersion() {
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
         auto check = ota_->CheckVersion();
-        if (!check) {
+        const bool moved = !check && ota_->NewServerAnswers();
+        if (moved) {
+            ota_->MoveToNewServer();
+        }
+        if (!check && !moved) {
             const auto& err = check.error();
             char error_message[160];
             int error_message_length =
@@ -679,7 +683,9 @@ void Application::InitializeProtocol() {
             silent_seconds_ = 0;
             voice_began_ = true;
             SetThinking(false);
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            if (!audio_service_.PushPacketToDecodeQueue(std::move(packet)) && !voice_dropped_.exchange(true)) {
+                ESP_LOGW(TAG, "Too much voice at once: words are lost");
+            }
         }
     });
 
@@ -767,6 +773,7 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
+                    voice_dropped_ = false;
                     last_reply_is_question_ = false;
                     if (SetDeviceState(kDeviceStateSpeaking)) {
                         SetThinking(true);  // until the first sound
@@ -1100,12 +1107,12 @@ void Application::HandleStopListeningEvent() {
 }
 
 // The model hears the word in Nexus' own voice too, and in "Lexus" and "plexus". The text comes about
-// half a second before the sound.
+// half a second before the sound, or more when the network has stopped and the voice is queuing.
 void Application::SaysItsName(bool says) {
     if (says) {
         name_until_ = INT64_MAX;
     } else if (name_until_ == INT64_MAX) {
-        name_until_ = esp_timer_get_time() + 1500000;
+        name_until_ = esp_timer_get_time() + (1500 + audio_service_.QueuedVoiceMs()) * 1000;
     }
 }
 
@@ -1166,6 +1173,7 @@ void Application::HandleWakeWordDetectedEvent() {
             ConfigureWakeWordForListening();
         } else {
             // Play popup sound and start listening again
+            follow_up_ms_ = 0;  // or the 2 s of the answer that is ending would stay, instead of 5
             play_popup_on_listening_ = true;
             SetListeningMode(GetDefaultListeningMode());
         }
@@ -1688,7 +1696,10 @@ void Application::StopNotification() {
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
     board.GetDisplay()->SetChatMessage("assistant", "");
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    // Or the next answer, on the channel that is still open, would arrive up to 1 s late
+    if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    }
     if (GetDeviceState() == kDeviceStateNotifying) {
         SetDeviceState(kDeviceStateIdle);
     }
@@ -2131,9 +2142,23 @@ void Application::CheckServerWhileIdle() {
     auto check = ota.CheckVersion();
     if (!check) {
         ESP_LOGW(TAG, "Server check failed: %s", check.error().ToString().c_str());
+    } else {
+        ESP_LOGI(TAG, "Server check OK");
+    }
+    bool moved = false;
+    // Before an update, which could fail here for ever. Not with a channel open: a conversation has one server
+    if (CanEnterSleepMode() && ota.NewServerAnswers()) {
+        moved = InMainTask([this, &ota]() {
+            if (!CanEnterSleepMode()) {
+                return AskResult::kBusy;  // again at the next check
+            }
+            ota.MoveToNewServer();
+            return AskResult::kAsked;
+        }) == AskResult::kAsked;
+    }
+    if (!check && !moved) {
         return;
     }
-    ESP_LOGI(TAG, "Server check OK");
     if (GetDeviceState() != kDeviceStateIdle || alarm_ringing) {
         return;  // someone started talking or an alarm is ringing: try again next time
     }

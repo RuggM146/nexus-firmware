@@ -116,8 +116,11 @@ private:
             colors[i] = {0, 24, 8};
         }
         static_cast<CircularStrip*>(GetLed())->SetMultiColors(colors);
-        // The beep plays at the new volume, so the user hears the level
-        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+        // The beep plays at the new volume, so the user hears the level. Not behind a queue of voice: with
+        // its 9 packets it must stay under MAX_DECODE_PACKETS_IN_QUEUE, or the keys would wait for room
+        if (Application::GetInstance().GetAudioService().QueuedVoiceMs() < 600) {
+            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+        }
     }
 
     // K1 (EXIO9) volume up, K2 (EXIO10) start/stop chat, K3 (EXIO11) volume down.

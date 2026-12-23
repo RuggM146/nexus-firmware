@@ -1,7 +1,6 @@
 #ifndef _OTA_H
 #define _OTA_H
 
-#include <cJSON.h>
 #include <cstddef>
 #include <expected>
 #include <functional>
@@ -11,6 +10,7 @@
 
 #include <esp_err.h>
 #include "board.h"
+#include "cjson_utils.h"
 #include "network_error.h"
 
 class Ota {
@@ -26,6 +26,10 @@ public:
     ~Ota();
 
     NetworkResult<> CheckVersion();
+    // Nexus: the server has moved, and the new one answers and knows this board. Asking changes nothing
+    bool NewServerAnswers();
+    // From now on that is the server: its answer counts like the one of any other check
+    void MoveToNewServer();
     esp_err_t Activate();
     bool HasActivationChallenge() { return has_activation_challenge_; }
     bool HasNewVersion() { return has_new_version_; }
@@ -53,7 +57,11 @@ public:
     bool NeedsRestart() const { return needs_restart_; }
 
 private:
+    NetworkResult<CJsonUniquePtr> Ask(const std::string& url);
+    void Apply(cJSON* root);
     void ApplyNexusSettings(cJSON* nexus);
+    std::string new_server_;  // "" = it has not moved
+    CJsonUniquePtr new_server_answer_;
     std::string activation_message_;
     std::string activation_code_;
     bool has_new_version_ = false;
@@ -76,7 +84,7 @@ private:
     bool IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion);
     static inline std::string failed_version_;  // of the last update, "" = none
     std::string GetActivationPayload();
-    std::unique_ptr<Http> SetupHttp();
+    std::unique_ptr<Http> SetupHttp(const std::string& url);
 };
 
 #endif // _OTA_H

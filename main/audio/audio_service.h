@@ -40,7 +40,8 @@
 #define OPUS_FRAME_DURATION_MS 60
 #define MAX_ENCODE_TASKS_IN_QUEUE 2
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
-#define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
+#define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)  // for who waits for room
+#define MAX_VOICE_PACKETS_IN_QUEUE (3000 / OPUS_FRAME_DURATION_MS)  // who does not: the network stops, then all comes at once
 #define MAX_SEND_PACKETS_IN_QUEUE (10000 / OPUS_FRAME_DURATION_MS)
 #define AUDIO_TESTING_MAX_DURATION_MS 10000
 #define MAX_TIMESTAMPS_IN_QUEUE 3
@@ -152,6 +153,7 @@ public:
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+    int QueuedVoiceMs();
     // Audio already decoded, at the codec's rate; waits for room. False when playback was reset
     bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t playback_id);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
@@ -197,6 +199,7 @@ private:
     static constexpr size_t kAudioTestingPacketCapacity =
         AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity> audio_decode_queue_;
+    int sounds_waiting_ = 0;  // for room in it
     FixedQueue<std::unique_ptr<AudioStreamPacket>, MAX_SEND_PACKETS_IN_QUEUE> audio_send_queue_;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity>
         audio_testing_queue_;

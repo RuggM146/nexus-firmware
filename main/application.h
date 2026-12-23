@@ -253,6 +253,7 @@ private:
     std::atomic<bool> asking_ = false;  // connecting for Ask or LetServerSpeak: the microphone waits
     bool long_follow_up_ = false;  // what is being said answers LetServerSpeak
     std::atomic<bool> voice_began_ = false;  // sound has arrived since LetServerSpeak
+    std::atomic<bool> voice_dropped_ = false;  // in this answer: the log says it once
     AskResult InMainTask(std::function<AskResult()> step);
     AskResult OpenChannelToAsk(const cJSON* event);
     std::atomic<int> silent_seconds_ = 0;  // since the server last sent something
