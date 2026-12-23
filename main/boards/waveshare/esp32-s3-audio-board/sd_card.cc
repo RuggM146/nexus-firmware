@@ -23,6 +23,7 @@
 #include "mcp_server.h"
 #include "ota.h"
 #include "settings.h"
+#include "sleep_sounds.h"
 
 #define TAG "SdCard"
 
@@ -228,6 +229,9 @@ static std::string_view TitleOf(std::string_view path) {
 std::string SongName(const std::string& path) {
     if (path.empty()) {
         return "";
+    }
+    if (path.starts_with(kSleepSoundPath)) {
+        return SleepSoundName(path);
     }
     std::string title(TitleOf(path)), folder(FolderOf(path));
     return folder == "Musica" || title.find(" - ") != std::string::npos ? title : folder + " - " + title;

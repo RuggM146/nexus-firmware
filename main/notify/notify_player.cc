@@ -6,6 +6,7 @@
 #include <memory>
 
 #include <esp_log.h>
+#include <esp_random.h>
 
 #include <esp_ae_rate_cvt.h>
 #include <esp_audio_simple_dec.h>
@@ -14,6 +15,7 @@
 #include "board.h"
 #include "http.h"
 #include "ogg_demuxer.h"
+#include "sleep_sound.h"
 
 namespace {
 constexpr int kHttpTimeoutMs = 5000;
@@ -176,6 +178,36 @@ void NotifyPlayer::WorkerEntry(void* arg) {
     vTaskDelete(nullptr);
 }
 
+bool NotifyPlayer::PushPcm(std::vector<int16_t>&& pcm, uint32_t playback_id) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        playback_drained_ = false;
+        stream_started_ = true;
+    }
+    return audio_service_.PushPcmToPlaybackQueue(std::move(pcm), playback_id);
+}
+
+bool NotifyPlayer::PlaySleepSound(const std::string& path, uint32_t playback_id) {
+    SleepSound::Kind kind;
+    int minutes;
+    if (!SleepSound::Parse(path.c_str(), kind, minutes)) {
+        return false;
+    }
+    ESP_LOGI(TAG, "Playing %s from %u s", path.c_str(), (unsigned)song_position_);
+    SleepSound sound(kind, minutes, song_position_, esp_random() | 1);
+    bool playing = true, heard = false;
+    while (playing && !IsCancelled(playback_id)) {
+        std::vector<int16_t> pcm(SleepSound::kRate / 10);  // 100 ms at a time
+        if (!sound.Read(pcm.data(), pcm.size())) {
+            break;
+        }
+        playing = PushPcm(std::move(pcm), playback_id);
+        song_position_ = sound.seconds();
+        heard = true;
+    }
+    return heard;
+}
+
 bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
     FILE* file = fopen(path.c_str(), "rb");
     if (file == nullptr) {
@@ -207,12 +239,7 @@ bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
     bool heard = false;
 
     auto push = [&]() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            playback_drained_ = false;
-            stream_started_ = true;
-        }
-        playing = audio_service_.PushPcmToPlaybackQueue(std::move(pcm), playback_id);
+        playing = PushPcm(std::move(pcm), playback_id);
         pcm = {};
         heard = true;
     };
@@ -312,8 +339,9 @@ void NotifyPlayer::WorkerTask() {
         playback_id = playback_id_;
     }
 
-    const bool is_file = audio_url[0] == '/';  // a song on the memory card
-    bool success = is_file && PlayMp3(audio_url, playback_id);
+    const bool is_file = audio_url[0] == '/';  // a song on the memory card, or a sleep sound
+    bool success = is_file && (audio_url.starts_with(kSleepSoundPath) ? PlaySleepSound(audio_url, playback_id)
+                                                                      : PlayMp3(audio_url, playback_id));
     auto http = is_file ? nullptr : Board::GetInstance().GetNetwork()->CreateHttp(0);
     if (http) {
         http->SetTimeout(kHttpTimeoutMs);

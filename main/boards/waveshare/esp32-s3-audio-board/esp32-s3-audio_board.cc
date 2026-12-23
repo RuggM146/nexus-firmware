@@ -10,6 +10,7 @@
 #include "board_doc.h"
 #include "board_sync.h"
 #include "night.h"
+#include "sleep_sounds.h"
 #include "rtc_clock.h"
 
 #include <esp_log.h>
@@ -285,6 +286,7 @@ public:
         StartBoardSync();
         InitializeBatteryGuard();
         AddSdMusicTools();
+        AddSleepTool();
     }
 
     // The version check tells the server how many songs the memory card holds (-1: no card)

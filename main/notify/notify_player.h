@@ -34,7 +34,8 @@ public:
     void OnPlaybackDrained();
     bool IsActive(uint32_t playback_id = 0) const;
     bool IsBusy() const;
-    // How far the last song of the memory card has gone, in bytes: as `song_start`, it goes on from there
+    // How far the last song has gone, in bytes of its file, or in seconds for a sleep sound: as
+    // `song_start`, it goes on from there
     size_t song_position() const { return song_position_; }
 
 private:
@@ -62,6 +63,8 @@ private:
     static void WorkerEntry(void* arg);
     void WorkerTask();
     bool PlayMp3(const std::string& path, uint32_t playback_id);
+    bool PlaySleepSound(const std::string& path, uint32_t playback_id);
+    bool PushPcm(std::vector<int16_t>&& pcm, uint32_t playback_id);
     bool IsCancelled(uint32_t playback_id) const;
     FinishedCallback CompleteLocked(uint32_t& playback_id);
 };

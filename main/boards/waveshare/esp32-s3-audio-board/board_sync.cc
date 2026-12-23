@@ -25,6 +25,7 @@
 #include "ota.h"
 #include "rtc_clock.h"
 #include "sd_card.h"
+#include "sleep_sounds.h"
 #include "system_info.h"
 
 #define TAG "BoardSync"
@@ -102,6 +103,7 @@ static std::string Request(bool with_doc, uint32_t rev) {
     cJSON_AddBoolToObject(music, "playing", songs.playing);
     cJSON_AddBoolToObject(music, "paused", songs.paused);
     cJSON_AddStringToObject(music, "title", SongName(songs.song).c_str());
+    cJSON_AddBoolToObject(music, "sleep", songs.song.starts_with(kSleepSoundPath));
     cJSON_AddNumberToObject(music, "index", songs.index);
     cJSON_AddNumberToObject(music, "count", songs.count);
     cJSON_AddBoolToObject(music, "shuffle", songs.shuffle);
@@ -156,6 +158,8 @@ static Result Execute(const std::string& command, const cJSON* args) {
         return {true, ""};
     } else if (command.starts_with("music.")) {
         return MusicCommand(command.substr(strlen("music.")), args);
+    } else if (command.starts_with("sleep.")) {
+        return SleepCommand(command.substr(strlen("sleep.")), args);
     } else if (command == "audio.stop_in") {
         auto minutes = cJSON_GetObjectItem(args, "minutes");
         return StopAudioIn(cJSON_IsNumber(minutes) ? minutes->valueint : -1);
