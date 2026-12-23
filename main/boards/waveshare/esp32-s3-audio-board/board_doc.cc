@@ -247,6 +247,7 @@ void LoadDoc() {
     }
     doc_ = std::move(doc);
     Application::interrupt = doc_.settings.interrupt;
+    Application::led_music = doc_.settings.led_music;
     ESP_LOGI(TAG, "Revision %u: %u alarms, %u memories", (unsigned)Store().sequence(),
              (unsigned)doc_.alarms.size(), (unsigned)doc_.memory.size());
 }
@@ -292,6 +293,7 @@ Result ChangeDoc(const std::function<std::string(BoardDoc&)>& change, const std:
     }
     doc_ = std::move(doc);
     Application::interrupt = doc_.settings.interrupt;
+    Application::led_music = doc_.settings.led_music;
     card_copy_due_ = true;
     ESP_LOGI(TAG, "Saved revision %u, %u bytes", (unsigned)Store().sequence(), (unsigned)json.size());
     return {true, done};

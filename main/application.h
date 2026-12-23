@@ -164,6 +164,9 @@ public:
     static inline std::atomic<bool> alarm_asks = false;
     // The user's choice: "Nexus" is also listened for while it speaks or plays music
     static inline std::atomic<bool> interrupt = true;
+    // The user's choice: the ring follows a song or the radio
+    static inline std::atomic<bool> led_music = true;
+    bool RingFollowsMusic() const { return led_music && (song_playing_ || radio_on_); }
     enum class AskResult { kAsked, kNoServer, kBusy };
     // Calls the server, asks `question` (a sound) and listens to the answer. It waits: never
     // from the main task.
@@ -196,7 +199,7 @@ private:
     Playlist music_{esp_random};
     bool music_paused_ = false;  // by the user, or by what interrupted it: until kResume, kNext or kPrevious
     bool new_song_ = false;      // the one in the list has not started yet, or it goes on from where it was
-    bool song_playing_ = false;  // only in the main task, like the functions below
+    std::atomic<bool> song_playing_ = false;  // written only in the main task, like the functions below
     std::atomic<bool> radio_on_ = false;  // the answer being spoken is a radio or a podcast
     std::atomic<int64_t> stop_audio_at_ = 0;
     bool MusicIsWaiting();

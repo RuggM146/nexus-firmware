@@ -62,6 +62,8 @@ private:
     std::atomic<int> color_, speak_color_;  // 0xRRGGBB
     std::atomic<int64_t> activated_until_ = 0;
     int breathe_step_ = 0;
+    int loudest_ = 0;        // of the music in the last seconds
+    int music_percent_ = 0;
 
     // Every pixel passes here
     void SetPixel(int index, StripColor color);
@@ -71,6 +73,7 @@ private:
     void ShowColors();
     void Listen();
     void Think();
+    void Speak();
 };
 
 #endif // _CIRCULAR_STRIP_H_

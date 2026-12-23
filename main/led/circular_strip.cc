@@ -240,6 +240,23 @@ void CircularStrip::Think() {
     });
 }
 
+// One steady colour; with music its strength follows the sound, against the loudest of the last
+// seconds: a quiet song moves it as much as a loud one
+void CircularStrip::Speak() {
+    StartStripTask(50, [this]() {
+        auto& app = Application::GetInstance();
+        int percent = 60;
+        if (app.RingFollowsMusic()) {
+            int level = app.GetAudioService().OutputLevel();
+            loudest_ = std::max({level, loudest_ - loudest_ / 256, 200});
+            int part = level * 100 / loudest_;
+            percent = music_percent_ = std::max(15 + part * part * 85 / 10000, music_percent_ - 8);
+        }
+        std::fill(colors_.begin(), colors_.end(), Shade(speak_color_, percent));
+        ShowColors();
+    });
+}
+
 void CircularStrip::OnActivated() {
     activated_until_ = esp_timer_get_time() + kActivationUs;
     OnStateChanged();
@@ -312,7 +329,7 @@ void CircularStrip::OnStateChanged() {
             break;
         case kDeviceStateSpeaking:
         case kDeviceStateNotifying:
-            app.IsThinking() ? Think() : SetAllColor(Shade(speak_color_, 60));
+            app.IsThinking() ? Think() : Speak();
             break;
         case kDeviceStateUpgrading: {
             StripColor color = { low_brightness_, default_brightness_, low_brightness_ };

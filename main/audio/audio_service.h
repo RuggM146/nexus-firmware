@@ -146,6 +146,9 @@ public:
     void SetMicrophoneOff(bool off) { microphone_off_ = off; }
     bool IsMicrophoneOff() const { return microphone_off_; }
 
+    // How loud the sound being played is, before the volume: the mean of its samples, 0 when there is none
+    int OutputLevel() const { return output_level_; }
+
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
@@ -203,6 +206,7 @@ private:
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
     std::atomic<uint32_t> playback_generation_ = 0;
+    std::atomic<int> output_level_ = 0;
     // For server AEC
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 

@@ -355,6 +355,11 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+        int sum = 0;
+        for (size_t i = 0; i < task.pcm.size(); i += 8) {
+            sum += std::abs(task.pcm[i]);
+        }
+        output_level_ = sum / (int)(task.pcm.size() / 8 + 1);
         codec_->OutputData(task.pcm);
 
         /* Update the last output time */
@@ -377,6 +382,9 @@ void AudioService::AudioOutputTask() {
         audio_queue_cv_.notify_all();
         lock.unlock();
 
+        if (notify_drained) {
+            output_level_ = 0;
+        }
         if (notify_drained && callbacks_.on_playback_drained) {
             callbacks_.on_playback_drained();
         }
