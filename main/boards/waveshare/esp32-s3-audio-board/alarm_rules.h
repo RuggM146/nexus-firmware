@@ -1,12 +1,14 @@
 #ifndef ALARM_RULES_H
 #define ALARM_RULES_H
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 
 // When an alarm rings. No ESP-IDF in here: tests/ runs it on a computer. Times are seconds on the
-// board clock, which holds local time. Days: bit 0 = Monday ... bit 6 = Sunday, 0 = no repetition.
+// board clock, which holds local time, where they are not said to be UTC. Days: bit 0 = Monday ...
+// bit 6 = Sunday, 0 = no repetition.
 
 static constexpr int64_t kDay = 24 * 3600;
 static constexpr int kLateSeconds = 5 * 60;  // missed by more than this, an alarm does not ring
@@ -43,6 +45,46 @@ inline bool IsNight(const std::string& start, const std::string& end, int64_t no
     auto minutes = [](const std::string& time) { return atoi(time.c_str()) * 60 + atoi(time.c_str() + 3); };
     const int from = minutes(start), to = minutes(end), at = now % kDay / 60;
     return from < to ? from <= at && at < to : from <= at || at < to;
+}
+
+// ---- summer time. The offset is how many minutes the board clock is ahead of UTC: 60 or 120 in Italy,
+// 0 = not known, or a place with other rules, where only the server moves the clock.
+
+// In the whole EU the clocks change on the last Sunday of March and of October, at 01:00 UTC
+inline int ItalyOffset(int64_t utc) {
+    using namespace std::chrono;
+    const sys_seconds now{seconds{utc}};
+    const auto year = year_month_day{floor<days>(now)}.year();
+    const auto change = [year](month month) { return sys_days{year / month / Sunday[last]} + hours{1}; };
+    return now >= change(March) && now < change(October) ? 120 : 60;
+}
+
+// The offset to remember when the server sets the clock: 0 if Italy has another one on that day
+inline int KnownOffset(int64_t now, int offset) {
+    return ItalyOffset(now - offset * 60) == offset ? offset : 0;
+}
+
+// Moves a clock on which summer time has begun or ended since it was last set or moved
+inline bool MoveClock(int64_t& now, int& offset) {
+    const int right = offset == 0 ? 0 : ItalyOffset(now - offset * 60);
+    const bool moved = right != offset;
+    now += (right - offset) * 60;
+    offset = right;
+    return moved;
+}
+
+// The UTC of a local time. What falls in the hour skipped in March is at its end, 03:00. The hour
+// that comes twice in October counts with `offset`: 120 the first time, 60 the second.
+inline int64_t ToUtc(int64_t local, int offset) {
+    if (offset == 0) {
+        return local;
+    }
+    for (int minutes : {offset, 180 - offset}) {
+        if (ItalyOffset(local - minutes * 60) == minutes) {
+            return local - minutes * 60;
+        }
+    }
+    return local - local % 3600 - 3600;
 }
 
 static constexpr const char* kDayNames[] = {"lunedi", "martedi", "mercoledi", "giovedi",

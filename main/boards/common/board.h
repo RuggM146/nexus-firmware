@@ -9,6 +9,7 @@
 #include <functional>
 #include <network_interface.h>
 #include <esp_system.h>
+#include <sys/time.h>
 #include <cJSON.h>
 
 #include "led/led.h"
@@ -89,8 +90,8 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
     virtual std::string GetBoardJson() = 0;
     virtual std::string GetDeviceStatusJson() = 0;
-    // The server has just set the clock
-    virtual void OnServerTime() {}
+    // The time from the server, local, and its minutes ahead of UTC
+    virtual void SetClock(const timeval& time, int offset) { settimeofday(&time, nullptr); }
 };
 
 #define DECLARE_BOARD(BOARD_CLASS_NAME) \

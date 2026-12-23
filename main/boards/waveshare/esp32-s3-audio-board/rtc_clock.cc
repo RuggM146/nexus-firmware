@@ -2,9 +2,12 @@
 
 #include <atomic>
 #include <ctime>
+#include <mutex>
 
 #include <esp_log.h>
-#include <sys/time.h>
+
+#include "alarm_rules.h"
+#include "settings.h"
 
 #define TAG "RtcClock"
 
@@ -15,6 +18,8 @@ static constexpr uint8_t kSeconds = 0x04;  // then minutes, hours, day, weekday,
 // I2cDevice restarts the board at the first error: an alarm clock must not
 static i2c_master_dev_handle_t chip_ = nullptr;
 static std::atomic<const char*> source_ = "none";
+static std::mutex mutex_;  // the clock and its offset change together
+static int offset_ = 0;
 
 static uint8_t ToBcd(int value) { return value / 10 << 4 | value % 10; }
 static int FromBcd(uint8_t value) { return (value >> 4) * 10 + (value & 0x0F); }
@@ -72,14 +77,10 @@ void StartRtc(i2c_master_bus_handle_t bus) {
     if (ClockIsSet()) {  // a restart keeps the time also without the chip
         source_ = "rtc";
     }
+    offset_ = Settings("clock", false).GetInt("offset");
 }
 
-void SaveClockToRtc() {
-    source_ = "server";
-    if (chip_ == nullptr) {
-        return;
-    }
-    time_t now = time(nullptr);
+static bool WriteRtc(time_t now) {
     struct tm tm;
     gmtime_r(&now, &tm);
     uint8_t control[] = {kControl1, 0};  // running, 24 hours
@@ -90,5 +91,45 @@ void SaveClockToRtc() {
     if (i2c_master_transmit(chip_, control, sizeof(control), 100) != ESP_OK ||
         i2c_master_transmit(chip_, date, sizeof(date), 100) != ESP_OK) {
         ESP_LOGW(TAG, "The clock chip did not take the time");
+        return false;
     }
+    return true;
+}
+
+// With mutex_ held
+static void Set(const timeval& time, int offset) {
+    settimeofday(&time, nullptr);
+    offset_ = offset;
+    if (chip_ != nullptr && !WriteRtc(time.tv_sec)) {
+        return;  // the next start finds the old time in the chip: with it goes the old offset
+    }
+    Settings settings("clock", true);
+    if (settings.GetInt("offset") != offset) {
+        settings.SetInt("offset", offset);
+    }
+}
+
+void SetClock(const timeval& time, int offset) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Set(time, KnownOffset(time.tv_sec, offset));
+    source_ = "server";
+}
+
+int64_t ClockNow(int& offset) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    timeval time;
+    gettimeofday(&time, nullptr);
+    int64_t now = time.tv_sec;
+    offset = offset_;
+    if (MoveClock(now, offset)) {
+        ESP_LOGI(TAG, "Summer time %s", offset == 120 ? "begins" : "ends");
+        time.tv_sec = now;
+        Set(time, offset);
+    }
+    return now;
+}
+
+int ClockOffset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return offset_;
 }

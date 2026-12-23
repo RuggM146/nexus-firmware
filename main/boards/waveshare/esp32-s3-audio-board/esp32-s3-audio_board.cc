@@ -294,7 +294,7 @@ public:
         return json + ",\"sd_songs\":" + std::to_string(CountSdSongs()) + "}";
     }
 
-    virtual void OnServerTime() override { SaveClockToRtc(); }
+    virtual void SetClock(const timeval& time, int offset) override { ::SetClock(time, offset); }
 
     virtual Led* GetLed() override {
         static CircularStrip led(BUILTIN_LED_GPIO, kLedCount);

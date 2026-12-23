@@ -267,8 +267,9 @@ static void AskForTheMorning() {
 
 static void AlarmTask(void*) {
     // Everything up to `done` has rung or is too late. An alarm that has already rung before a
-    // restart does not ring again.
+    // restart does not ring again. In UTC: summer time moves the clock, not what is done.
     int64_t done = Settings("alarms", false).GetInt("rung");
+    int offset = ClockOffset();
     bool first = true;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -276,19 +277,27 @@ static void AlarmTask(void*) {
         if (!ClockIsSet() || Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
             continue;  // after an update the board restarts, and rings then
         }
+        const int old_offset = offset;
+        const int64_t now = ClockNow(offset);
+        const int64_t utc = now - offset * 60;
         UpdateNight();  // in this task: an alarm that rings has a volume of its own
-        const int64_t now = time(nullptr);
-        if (done > now + kLateSeconds) {  // the clock went back, or the saved time is from a wrong one
-            done = first ? 0 : now;
+        if (done > utc + kLateSeconds) {  // the clock went back, or the saved time is from a wrong one
+            done = first ? 0 : utc;
         }
         if (first) {
-            done = std::max(now - kLateSeconds, done);
+            done = std::max(utc - kLateSeconds, done);
             first = false;
         }
         bool ring = false, ask = false, repeated = false, changed = false;
         std::string sound;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (old_offset != offset && old_offset != 0 && offset != 0) {
+                for (auto& timer : timers_) {  // they count the time that passes, not the hour
+                    timer.when += (offset - old_offset) * 60;
+                }
+                changed = true;
+            }
             while (!timers_.empty() && timers_.front().when <= now) {
                 // One missed while the board was off rings only if it is just a little late
                 ring |= now - timers_.front().when < kLateSeconds;
@@ -307,7 +316,10 @@ static void AlarmTask(void*) {
             }
             bool once = alarm.days == 0;
             changed |= once && alarm.at <= now;  // to be switched off, or worked out
-            if (RingsNow(once ? alarm.at : LastRing(alarm.hour, alarm.minute, alarm.days, now), done, now)) {
+            const int64_t when = once ? alarm.at : LastRing(alarm.hour, alarm.minute, alarm.days, now);
+            // In the hour that comes twice a repeated alarm rings the first time; one that is still to
+            // ring once may have been set in the second
+            if (RingsNow(ToUtc(when, once || offset == 0 ? offset : 120), done, utc)) {
                 ESP_LOGI(TAG, "Alarm %d", alarm.id);
                 ring = true;
                 ask |= alarm.morning;
@@ -315,7 +327,7 @@ static void AlarmTask(void*) {
                 sound = alarm.sound;
             }
         }
-        done = now;
+        done = utc;
         if (changed) {
             ChangeDoc([now](BoardDoc& doc) -> std::string {
                 for (auto& alarm : doc.alarms) {
@@ -330,7 +342,7 @@ static void AlarmTask(void*) {
             }, "");
         }
         if (repeated) {
-            Settings("alarms", true).SetInt("rung", now);
+            Settings("alarms", true).SetInt("rung", utc);
         }
         if (ring) {
             Ring(sound, GetDoc().settings.alarm_volume, ask);
