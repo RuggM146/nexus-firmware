@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "ssid_manager.h"
 #include "system_info.h"
+#include "update_rules.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -17,6 +18,9 @@
 #include <esp_efuse.h>
 #include <esp_efuse_table.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
 #include <http_parser.h>
 #include <strings.h>
 #ifdef SOC_HMAC_SUPPORTED
@@ -159,6 +163,10 @@ NetworkResult<> Ota::CheckVersion() {
         const auto first_property = data.find_first_not_of(" \r\n\t", root_start + 1);
         data.insert(root_end, std::string(first_property == root_end ? "" : ",") +
                                   "\"protocol\":" + encoded.get());
+        // Every time: the server forgets it when it restarts. Only digits and dots, or it is not newer
+        if (!failed_version_.empty() && IsNewVersionAvailable(current_version_, failed_version_)) {
+            data.insert(data.rfind('}'), ",\"update_failed\":\"" + failed_version_ + "\"");
+        }
     }
     std::string method = data.length() > 0 ? "POST" : "GET";
     http->SetContent(std::move(data));
@@ -299,7 +307,10 @@ NetworkResult<> Ota::CheckVersion() {
         if (cJSON_IsString(version) && cJSON_IsString(url)) {
             // Check if the version is newer, for example, 0.1.0 is newer than 0.0.1
             has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
-            if (has_new_version_) {
+            if (has_new_version_ && firmware_version_ == failed_version_) {
+                ESP_LOGW(TAG, "Version %s did not start on this board: not again", firmware_version_.c_str());
+                has_new_version_ = false;
+            } else if (has_new_version_) {
                 ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());
             } else {
                 ESP_LOGI(TAG, "Current is the latest version");
@@ -323,7 +334,57 @@ NetworkResult<> Ota::CheckVersion() {
     return {};
 }
 
+static UpdateNotes ReadUpdateNotes() {
+    Settings settings("nexus");
+    return {settings.GetString("upd_try"), settings.GetString("upd_cut"), settings.GetString("upd_failed")};
+}
+
+static void SaveUpdateNotes(const UpdateNotes& notes) {
+    const UpdateNotes saved = ReadUpdateNotes();
+    Settings settings("nexus", true);
+    for (auto [key, before, now] : {std::tuple{"upd_try", &saved.tried, &notes.tried},
+                                    std::tuple{"upd_cut", &saved.cut, &notes.cut},
+                                    std::tuple{"upd_failed", &saved.failed, &notes.failed}}) {
+        if (*before != *now) {
+            settings.SetString(key, *now);
+        }
+    }
+}
+
+void Ota::JudgeLastUpdate() {
+    auto notes = ReadUpdateNotes();
+    const std::string running = esp_app_get_description()->version;
+    esp_app_desc_t description = {};
+    auto given_up = esp_ota_get_last_invalid_partition();
+    if (given_up != nullptr) {
+        esp_ota_get_partition_description(given_up, &description);
+    }
+    const auto reason = esp_reset_reason();
+    JudgeUpdate(notes, running, description.version, reason == ESP_RST_POWERON || reason == ESP_RST_BROWNOUT);
+    SaveUpdateNotes(notes);
+    failed_version_ = notes.failed;
+    if (!notes.tried.empty()) {
+        ESP_LOGI(TAG, "Version %s is on trial", running.c_str());
+    } else if (!notes.failed.empty()) {
+        ESP_LOGW(TAG, "Version %s did not start here, running %s", notes.failed.c_str(), running.c_str());
+    } else if (!notes.cut.empty()) {
+        ESP_LOGW(TAG, "The power went while version %s was on trial: it will be tried again", notes.cut.c_str());
+    }
+}
+
+void Ota::MarkValidAfterAWhile() {
+    static bool done = false;
+    wifi_mode_t mode;
+    if (!done && HasRunEnough(esp_timer_get_time(), esp_wifi_get_mode(&mode) == ESP_OK)) {
+        done = true;
+        MarkCurrentVersionValid();
+    }
+}
+
 void Ota::MarkCurrentVersionValid() {
+    auto notes = ReadUpdateNotes();
+    UpdateIsGood(notes);
+    SaveUpdateNotes(notes);
     auto partition = esp_ota_get_running_partition();
     if (strcmp(partition->label, "factory") == 0) {
         ESP_LOGI(TAG, "Running from factory partition, skipping");
@@ -354,7 +415,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
     ESP_LOGI(TAG, "Writing to partition %s at offset 0x%lx", update_partition->label, update_partition->address);
     bool image_header_checked = false;
-    std::string image_header;
+    std::string image_header, new_version;
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
@@ -425,6 +486,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
                     return false;
                 }
 
+                new_version = new_app_info.version;
                 image_header_checked = true;
                 std::string().swap(image_header);
             }
@@ -461,6 +523,8 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         return false;
     }
 
+    // Before it can start, or a version that fails would be installed for ever
+    Settings("nexus", true).SetString("upd_try", new_version);
     err = esp_ota_set_boot_partition(update_partition);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set boot partition: %s", esp_err_to_name(err));

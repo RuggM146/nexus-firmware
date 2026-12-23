@@ -191,6 +191,7 @@ void WifiBoard::RestartIntoWifiSetup() {
         if (!WifiManager::GetInstance().IsConfigMode()) {
             Settings("nexus", true).SetInt("wifi_setup", 1);
         }  // else: back to the saved networks
+        Ota::MarkCurrentVersionValid();  // the user wants this restart: it does not mean that the version is bad
         esp_restart();
     }, "wifi_setup", 4096, nullptr, 5, nullptr);
 }

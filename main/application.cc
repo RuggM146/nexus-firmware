@@ -123,6 +123,7 @@ void Application::SetCharacterColors(const cJSON* json) {
 }
 
 void Application::Initialize() {
+    Ota::JudgeLastUpdate();
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
 
@@ -369,6 +370,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            Ota::MarkValidAfterAWhile();
             CheckServerIsAlive();
             if (stop_audio_at_ != 0 && esp_timer_get_time() >= stop_audio_at_) {
                 ESP_LOGI(TAG, "The time set for the music is over");
@@ -605,6 +607,8 @@ void Application::CheckNewVersion() {
             vTaskDelay(pdMS_TO_TICKS(500));
         }
 
+        // The server has answered: this version works, also if a newer one is waiting
+        Ota::MarkCurrentVersionValid();
         if (ota_->HasNewVersion()) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
                 return;  // This line will never be reached after reboot
@@ -612,8 +616,6 @@ void Application::CheckNewVersion() {
             // If upgrade failed, continue to normal operation
         }
 
-        // No new version, mark the current version as valid
-        ota_->MarkCurrentVersionValid();
         if (ota_->NeedsRestart()) {
             Reboot();  // a console setting changed while the device was off
         }
@@ -1717,6 +1719,7 @@ ListeningMode Application::GetDefaultListeningMode() const {
 
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
+    Ota::MarkCurrentVersionValid();  // who asks for it can use this version: no way back
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
     }
