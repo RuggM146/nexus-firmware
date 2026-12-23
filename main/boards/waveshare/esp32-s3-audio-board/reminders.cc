@@ -278,9 +278,16 @@ static std::string AddReminder(const PropertyList& properties) {
     if (days < 0) {
         return "Giorni non capiti: usa lun,mar,mer,gio,ven,sab,dom oppure tutti.";
     }
-    const int hour = properties["hour"].value<int>(), minute = properties["minute"].value<int>();
+    int hour = properties["hour"].value<int>(), minute = properties["minute"].value<int>();
     auto date = properties["date"].value<std::string>();
-    if (days == 0 && date.empty()) {
+    if (const int in_minutes = properties["in_minutes"].value<int>(); in_minutes > 0 && days == 0) {
+        const int64_t local = time(nullptr) + in_minutes * 60 + 30;  // to the nearest minute
+        hour = local / 3600 % 24;
+        minute = local / 60 % 60;
+        date = DateIso(local);
+    } else if (hour < 0) {
+        return "Manca l'ora: chiedi quando.";
+    } else if (days == 0 && date.empty()) {
         date = DateIso(NextRing(hour, minute, 0, time(nullptr)));
     }
     CJsonUniquePtr json(cJSON_CreateObject());
@@ -324,10 +331,12 @@ void AddReminderTools() {
         "\"ogni lunedì alle 8 ricordami la palestra\", \"ricordamelo tra dieci minuti\". Not for waking up "
         "(self.alarm.set_alarm) nor for a countdown (self.alarm.set_timer). text: only what to remember, e.g. "
         "\"chiamare la mamma\". date: \"YYYY-MM-DD\", empty = the next time that hour comes. days, for a "
-        "repeated one: \"tutti\" or a list from lun,mar,mer,gio,ven,sab,dom. The answer has the board's "
+        "repeated one: \"tutti\" or a list from lun,mar,mer,gio,ven,sab,dom. in_minutes: for \"tra dieci minuti\" "
+        "or \"tra due ore\" (120), without hour, minute and date: the device counts. The answer has the board's "
         "present date and time: if the reminder is on the wrong day, remove it and add it again.",
         PropertyList({Property("text", kPropertyTypeString).SetMaxLength(kMaxReminderText),
-                      Property("hour", kPropertyTypeInteger, 0, 23),
+                      Property("in_minutes", kPropertyTypeInteger, 0, 0, 7 * 24 * 60),
+                      Property("hour", kPropertyTypeInteger, -1, -1, 23),
                       Property("minute", kPropertyTypeInteger, 0, 0, 59),
                       Property("date", kPropertyTypeString, std::string()),
                       Property("days", kPropertyTypeString, std::string())}),
