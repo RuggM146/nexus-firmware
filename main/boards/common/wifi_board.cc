@@ -187,7 +187,8 @@ void WifiBoard::RestartIntoWifiSetup() {
     // From its own task: the callers are timers, and the main loop can be busy connecting.
     // A restart works the same from every state, with nothing to take apart.
     xTaskCreate([](void*) {
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring) {
+        // Not the device state: without a router it stays "configuring" also after the page is closed
+        if (!WifiManager::GetInstance().IsConfigMode()) {
             Settings("nexus", true).SetInt("wifi_setup", 1);
         }  // else: back to the saved networks
         esp_restart();
