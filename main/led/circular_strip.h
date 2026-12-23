@@ -26,6 +26,8 @@ public:
     void OnStateChanged() override;
     void BlinkError() override;
     void SetBrightness(uint8_t default_brightness, uint8_t low_brightness);
+    // Percent of every colour shown from now on, 0 = dark: for the night
+    void SetIntensity(int percent);
     void SetAllColor(StripColor color);
     void SetSingleColor(uint8_t index, StripColor color);
     void SetMultiColors(const std::vector<StripColor>& colors);
@@ -54,6 +56,10 @@ private:
     StripColor breathe_color_   = {};
     int        scroll_offset_   = 0;
 
+    std::atomic<int> intensity_ = 100;
+
+    // Every pixel passes here
+    void SetPixel(int index, StripColor color);
     void StartStripTask(int interval_ms, std::function<void()> cb);
     void Rainbow(StripColor low, StripColor high, int interval_ms);
     void FadeOut(int interval_ms);

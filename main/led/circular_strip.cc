@@ -49,13 +49,24 @@ CircularStrip::~CircularStrip() {
     }
 }
 
+void CircularStrip::SetPixel(int index, StripColor color) {
+    // Rounded up: what is lit stays lit
+    auto dim = [this](int value) { return (value * intensity_ + 99) / 100; };
+    led_strip_set_pixel(led_strip_, index, dim(color.red), dim(color.green), dim(color.blue));
+}
+
+void CircularStrip::SetIntensity(int percent) {
+    if (intensity_.exchange(percent) != percent) {
+        OnStateChanged();  // what is lit now changes too
+    }
+}
 
 void CircularStrip::SetAllColor(StripColor color) {
     std::lock_guard<std::mutex> lock(mutex_);
     esp_timer_stop(strip_timer_);
     for (int i = 0; i < max_leds_; i++) {
         colors_[i] = color;
-        led_strip_set_pixel(led_strip_, i, color.red, color.green, color.blue);
+        SetPixel(i, color);
     }
     led_strip_refresh(led_strip_);
 }
@@ -64,7 +75,7 @@ void CircularStrip::SetSingleColor(uint8_t index, StripColor color) {
     std::lock_guard<std::mutex> lock(mutex_);
     esp_timer_stop(strip_timer_);
     colors_[index] = color;
-    led_strip_set_pixel(led_strip_, index, color.red, color.green, color.blue);
+    SetPixel(index, color);
     led_strip_refresh(led_strip_);
 }
 
@@ -74,7 +85,7 @@ void CircularStrip::SetMultiColors(const std::vector<StripColor>& colors) {
     int count = std::min(max_leds_, static_cast<int>(colors.size()));
     for (int i = 0; i < count; i++) {
         colors_[i] = colors[i];
-        led_strip_set_pixel(led_strip_, i, colors[i].red, colors[i].green, colors[i].blue);
+        SetPixel(i, colors[i]);
     }
     led_strip_refresh(led_strip_);
 }
@@ -87,7 +98,7 @@ void CircularStrip::Blink(StripColor color, int interval_ms) {
     StartStripTask(interval_ms, [this]() {
         if (blink_on_) {
             for (int i = 0; i < max_leds_; i++) {
-                led_strip_set_pixel(led_strip_, i, colors_[i].red, colors_[i].green, colors_[i].blue);
+                SetPixel(i, colors_[i]);
             }
             led_strip_refresh(led_strip_);
         } else {
@@ -110,7 +121,7 @@ void CircularStrip::BlinkError() {
         }
         blink_counter_--;
         for (int i = 0; i < max_leds_; i++) {
-            led_strip_set_pixel(led_strip_, i, blink_counter_ % 2 ? 64 : 0, 0, 0);
+            SetPixel(i, {static_cast<uint8_t>(blink_counter_ % 2 ? 64 : 0), 0, 0});
         }
         led_strip_refresh(led_strip_);
     });
@@ -126,7 +137,7 @@ void CircularStrip::FadeOut(int interval_ms) {
             if (colors_[i].red != 0 || colors_[i].green != 0 || colors_[i].blue != 0) {
                 all_off = false;
             }
-            led_strip_set_pixel(led_strip_, i, colors_[i].red, colors_[i].green, colors_[i].blue);
+            SetPixel(i, colors_[i]);
         }
         if (all_off) {
             led_strip_clear(led_strip_);
@@ -155,7 +166,7 @@ void CircularStrip::Breathe(StripColor low, StripColor high, int interval_ms) {
                 breathe_up_ = true;
         }
         for (int i = 0; i < max_leds_; i++)
-            led_strip_set_pixel(led_strip_, i, breathe_color_.red, breathe_color_.green, breathe_color_.blue);
+            SetPixel(i, breathe_color_);
         led_strip_refresh(led_strip_);
     });
 }
@@ -175,7 +186,7 @@ void CircularStrip::Scroll(StripColor low, StripColor high, int length, int inte
             colors_[i] = high;
         }
         for (int i = 0; i < max_leds_; i++) {
-            led_strip_set_pixel(led_strip_, i, colors_[i].red, colors_[i].green, colors_[i].blue);
+            SetPixel(i, colors_[i]);
         }
         led_strip_refresh(led_strip_);
         scroll_offset_ = (offset + 1) % max_leds_;

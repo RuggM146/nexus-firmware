@@ -109,6 +109,16 @@ static void TestAlarms() {
     assert(DaysText(3) == "lun,mar" && DaysText(127) == "tutti i giorni" && DaysText(0) == "una volta");
 }
 
+static void TestNight() {
+    assert(!IsNight("23:00", "07:00", At(0, 22, 59, 59)) && IsNight("23:00", "07:00", At(0, 23, 0)));
+    assert(IsNight("23:00", "07:00", At(1, 0, 0)) && IsNight("23:00", "07:00", At(1, 6, 59, 59)));
+    assert(!IsNight("23:00", "07:00", At(1, 7, 0)) && !IsNight("23:00", "07:00", At(1, 12, 0)));
+    assert(IsNight("13:30", "15:00", At(1, 13, 30)) && !IsNight("13:30", "15:00", At(1, 15, 0)));
+    assert(!IsNight("13:30", "15:00", At(1, 13, 29)) && !IsNight("13:30", "15:00", At(1, 0, 0)));
+    assert(IsNight("22:15", "00:00", At(1, 23, 59)) && !IsNight("22:15", "00:00", At(1, 0, 0)));
+    assert(IsNight("08:00", "08:00", At(1, 7, 59)) && IsNight("08:00", "08:00", At(1, 8, 0)));
+}
+
 static uint32_t NextSeed() {
     static uint32_t seed = 0;
     return ++seed;
@@ -181,6 +191,7 @@ static void TestPlaylist() {
 int main() {
     TestTwoCopies();
     TestAlarms();
+    TestNight();
     TestPlaylist();
     puts("ok");
 }

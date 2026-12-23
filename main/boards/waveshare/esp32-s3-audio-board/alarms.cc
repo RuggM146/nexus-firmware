@@ -17,6 +17,7 @@
 #include "config.h"
 #include "led/circular_strip.h"
 #include "mcp_server.h"
+#include "night.h"
 #include "rtc_clock.h"
 #include "settings.h"
 
@@ -272,6 +273,7 @@ static void AlarmTask(void*) {
         if (!ClockIsSet() || Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
             continue;  // after an update the board restarts, and rings then
         }
+        UpdateNight();  // in this task: an alarm that rings has a volume of its own
         const int64_t now = time(nullptr);
         if (done > now + kLateSeconds) {  // the clock went back, or the saved time is from a wrong one
             done = first ? 0 : now;

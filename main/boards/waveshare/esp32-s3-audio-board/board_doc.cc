@@ -259,6 +259,11 @@ std::vector<Alarm> GetAlarms() {
     return doc_.alarms;
 }
 
+Night GetNight() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return doc_.night;
+}
+
 std::string DocJson() {
     return ToJson(GetDoc());
 }

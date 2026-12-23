@@ -494,7 +494,9 @@ void ApplySdSettings() {
         } else if (strcasecmp(name.c_str(), "password") == 0) {
             password = value;
         } else if (strcasecmp(name.c_str(), "volume") == 0) {
-            Settings("audio", true).SetInt("output_volume", std::clamp(atoi(value.c_str()), 0, 100));
+            Settings audio("audio", true);
+            audio.SetInt("output_volume", std::clamp(atoi(value.c_str()), 0, 100));
+            audio.SetInt("day_volume", -1);  // the night would bring the old one back
         } else if (strcasecmp(name.c_str(), "server") == 0) {
             // The address as people know it: the page the board asks for is added here
             if (value.find("://") == std::string::npos) {

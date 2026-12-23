@@ -9,6 +9,7 @@
 #include "alarms.h"
 #include "board_doc.h"
 #include "board_sync.h"
+#include "night.h"
 #include "rtc_clock.h"
 
 #include <esp_log.h>
@@ -280,6 +281,7 @@ public:
         LoadDoc();
         StartAlarms();
         AddMemoryTools();
+        AddNightTool();
         StartBoardSync();
         InitializeBatteryGuard();
         AddSdMusicTools();

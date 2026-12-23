@@ -2,6 +2,7 @@
 #define ALARM_RULES_H
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 // When an alarm rings. No ESP-IDF in here: tests/ runs it on a computer. Times are seconds on the
@@ -35,6 +36,13 @@ inline int64_t LastRing(int hour, int minute, int days, int64_t now) {
 // Whether something set for `when` rings now, if everything up to `done` has been dealt with
 inline bool RingsNow(int64_t when, int64_t done, int64_t now) {
     return when > done && when <= now && now - when < kLateSeconds;
+}
+
+// Whether `now` is between two times, "HH:MM", also over midnight. The same time twice = all day
+inline bool IsNight(const std::string& start, const std::string& end, int64_t now) {
+    auto minutes = [](const std::string& time) { return atoi(time.c_str()) * 60 + atoi(time.c_str() + 3); };
+    const int from = minutes(start), to = minutes(end), at = now % kDay / 60;
+    return from < to ? from <= at && at < to : from <= at || at < to;
 }
 
 static constexpr const char* kDayNames[] = {"lunedi", "martedi", "mercoledi", "giovedi",

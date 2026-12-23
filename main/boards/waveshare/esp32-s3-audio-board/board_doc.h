@@ -59,6 +59,7 @@ static constexpr int kMaxAlarms = 10;
 void LoadDoc();
 BoardDoc GetDoc();
 std::vector<Alarm> GetAlarms();
+Night GetNight();
 std::string DocJson();
 // Grows by one at every change
 uint32_t DocRev();
