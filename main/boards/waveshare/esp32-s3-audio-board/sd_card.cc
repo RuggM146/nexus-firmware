@@ -154,6 +154,13 @@ void WriteSdBackup(const std::string& json) {
     }
 }
 
+void EraseSdBackup() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (Mount()) {
+        remove("/sdcard/Nexus/backup.json");  // fails when there is none: harmless
+    }
+}
+
 // "Caffè_Nero" -> " caffe nero ": lower case, no accents, every word between spaces
 static std::string Plain(std::string_view text) {
     static const char kLatin1[] = "aaaaaaaceeeeiiiidnooooo ouuuuyts";  // U+00C0 to U+00DF, then again

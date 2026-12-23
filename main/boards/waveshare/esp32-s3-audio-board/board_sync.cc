@@ -23,6 +23,7 @@
 #include "board_doc.h"
 #include "board_key.h"
 #include "cjson_utils.h"
+#include "gift.h"
 #include "ota.h"
 #include "reminders.h"
 #include "rtc_clock.h"
@@ -179,6 +180,8 @@ static Result Execute(const std::string& command, const cJSON* args) {
     } else if (command == "alarm.stop") {
         Application::GetInstance().StopAlarm();
         return {true, ""};
+    } else if (command == "gift.prepare") {
+        return PrepareGift(cJSON_IsTrue(cJSON_GetObjectItem(args, "wifi")));
     }
     return {false, "Questa scheda non conosce ancora questo comando."};
 }
@@ -261,6 +264,7 @@ static void SyncTask(void*) {
         wait_seconds = 5;
         answers_++;
         results_.clear();
+        GiftConfirmed();
         if (with_doc) {
             sent_rev = rev;
         }

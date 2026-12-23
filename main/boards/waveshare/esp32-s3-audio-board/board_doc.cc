@@ -8,6 +8,7 @@
 #include <esp_rom_crc.h>
 
 #include "application.h"
+#include "gift.h"
 #include "mcp_server.h"
 #include "sd_card.h"
 #include "two_copies.h"
@@ -118,6 +119,17 @@ Result ChangeDoc(const std::function<std::string(BoardDoc&)>& change, const std:
     return {true, done};
 }
 
+bool EraseDoc() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const BoardDoc empty;
+    const std::string json = DocToJson(empty);
+    if (!Store().Save(json) || !Store().Save(json)) {
+        return false;
+    }
+    doc_ = empty;
+    return true;
+}
+
 void BackUpDoc() {
     if (card_copy_due_.exchange(false)) {
         WriteSdBackup(DocJson());
@@ -130,7 +142,7 @@ Result SaveMemory(int id, const std::string& text) {
     if (text.empty() || text.size() > kMaxMemoryText) {
         return {false, "Il ricordo deve avere da 1 a 200 caratteri."};
     }
-    return ChangeDoc([&](BoardDoc& doc) -> std::string {
+    auto result = ChangeDoc([&](BoardDoc& doc) -> std::string {
         if (id == 0) {
             if (doc.memory.size() >= kMaxMemories) {
                 return "Ci sono già 40 ricordi: cancellane prima qualcuno.";
@@ -145,6 +157,10 @@ Result SaveMemory(int id, const std::string& text) {
         memory->text = text;
         return "";
     }, "Fatto: lo ricorderò.");
+    if (result.ok) {
+        EndGift();
+    }
+    return result;
 }
 
 Result DeleteMemory(int id) {

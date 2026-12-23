@@ -95,6 +95,8 @@ uint32_t DocRev();
 // `change` edits a copy and returns an error for the user, or "" to keep it. It is kept only once
 // it is safe in the flash.
 Result ChangeDoc(const std::function<std::string(BoardDoc&)>& change, const std::string& done);
+// Back to an empty document, in both copies: nothing of the old one stays in the flash
+bool EraseDoc();
 // After a change, writes the copy on the memory card. Not from the main loop: a card is slow.
 void BackUpDoc();
 

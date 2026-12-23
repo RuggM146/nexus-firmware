@@ -9,6 +9,7 @@
 #include "alarms.h"
 #include "board_doc.h"
 #include "board_sync.h"
+#include "gift.h"
 #include "night.h"
 #include "reminders.h"
 #include "sleep_sounds.h"
@@ -235,6 +236,13 @@ private:
         SleepUntilCharged();
     }
 
+    // Ready for the box: dark and silent until it is switched off and on again, no key wakes it
+    void SleepInTheBox() {
+        static_cast<CircularStrip*>(GetLed())->SetAllColor({0, 0, 0});
+        esp_io_expander_set_level(io_expander, IO_EXPANDER_PIN_NUM_8, 0);  // speaker amplifier
+        esp_deep_sleep_start();
+    }
+
     void InitializeBatteryGuard() {
         xTaskCreate([](void* arg) {
             auto* board = static_cast<CustomBoard*>(arg);
@@ -277,10 +285,13 @@ public:
         StartRtc(i2c_bus_);
         InitializeTca9555();
         ApplySdSettings();  // before the Wi-Fi starts and the codec reads its volume
+        LoadDoc();
+        if (EraseForGift()) {
+            SleepInTheBox();
+        }
         InitializeButtons();
         InitializeExpanderButtons();  // last: the callbacks use the display and codec
         InitializeServerKeepAwake();
-        LoadDoc();
         StartAlarms();
         AddReminderTools();
         AddMemoryTools();
@@ -289,6 +300,7 @@ public:
         InitializeBatteryGuard();
         AddSdMusicTools();
         AddSleepTool();
+        StartGift();
     }
 
     // The version check tells the server how many songs the memory card holds (-1: no card)
