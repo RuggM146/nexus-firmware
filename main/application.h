@@ -156,6 +156,10 @@ public:
 
     // Ends the music, the answer or the conversation: sounds are not mixed
     void MakeRoomForAlarm();
+    // A song of the memory card as the sound of the alarm that is ringing, also without the network.
+    // Never from the main task.
+    bool PlayAlarmSong(const std::string& path);
+    bool AlarmSongPlays() const { return alarm_song_ && notify_player_.IsActive(); }
     // K2, the wake word or the panel: silence at once
     void StopAlarm();
     // While it rings: no update or restart, and a lower bar for the wake word. Cleared to silence it.
@@ -167,10 +171,16 @@ public:
     // The user's choice: the ring follows a song or the radio
     static inline std::atomic<bool> led_music = true;
     bool RingFollowsMusic() const { return led_music && (song_playing_ || radio_on_); }
+    bool SleepSoundPlays() const { return sleep_sound_; }
     enum class AskResult { kAsked, kNoServer, kBusy };
-    // Calls the server, asks `question` (a sound) and listens to the answer. It waits: never
-    // from the main task.
-    AskResult AskAfterAlarm(const std::string_view& question, bool morning);
+    // Calls the server and tells it `event`, a "nexus" message, asks `question` (a sound) and listens
+    // to the answer. It waits: never from the main task.
+    AskResult Ask(const std::string_view& question, const cJSON* event);
+    // The other way round: the server answers the event by speaking, then the board listens. kAsked as
+    // soon as it speaks, kBusy if K2 was pressed before.
+    // Only a conversation or an alarm is in its way: the music and the radio end.
+    AskResult LetServerSpeak(const std::string_view& chime, const cJSON* event);
+    bool InConversation() const;
     AudioService& GetAudioService() { return audio_service_; }
     
     /**
@@ -201,6 +211,9 @@ private:
     bool music_paused_ = false;  // by the user, or by what interrupted it: until kResume, kNext or kPrevious
     bool new_song_ = false;      // the one in the list has not started yet, or it goes on from where it was
     std::atomic<bool> song_playing_ = false;  // written only in the main task, like the functions below
+    std::atomic<bool> sleep_sound_ = false;   // the song is one of the sounds made for sleeping
+    std::atomic<bool> alarm_song_ = false;
+    size_t song_start_ = 0;  // where the song goes on from
     std::atomic<bool> radio_on_ = false;  // the answer being spoken is a radio or a podcast
     std::atomic<int64_t> stop_audio_at_ = 0;
     bool MusicIsWaiting();
@@ -231,7 +244,10 @@ private:
     void SetThinking(bool thinking);
     std::atomic<bool> server_failed_ = false;  // told to the user as soon as the board is idle
     std::atomic<bool> retry_version_check_ = false;
-    bool asking_ = false;  // connecting for AskAfterAlarm: the microphone waits for the question
+    std::atomic<bool> asking_ = false;  // connecting for Ask or LetServerSpeak: the microphone waits
+    bool long_follow_up_ = false;  // what is being said answers LetServerSpeak
+    AskResult InMainTask(std::function<AskResult()> step);
+    AskResult OpenChannelToAsk(const cJSON* event);
     std::atomic<int> silent_seconds_ = 0;  // since the server last sent something
     void ReportServerFailure();
     void ChannelNotOpened();

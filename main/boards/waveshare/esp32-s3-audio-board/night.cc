@@ -18,6 +18,11 @@
 
 static constexpr int kDimmed = 25;  // percent
 
+int NightLimit() {
+    const Night night = GetNight();
+    return night.on && IsNight(night.start, night.end, time(nullptr)) ? night.volume : -1;
+}
+
 void UpdateNight() {
     // The user's volume, to go back to; -1 = the night has not lowered it. Kept in NVS: the board may
     // restart in the night, and what the codec saves is the volume of the night.
@@ -31,10 +36,10 @@ void UpdateNight() {
     };
 
     const Night night = GetNight();
-    const bool now = night.on && IsNight(night.start, night.end, time(nullptr));
+    const int new_limit = NightLimit();
+    const bool now = new_limit >= 0;
     static_cast<CircularStrip*>(Board::GetInstance().GetLed())
         ->SetIntensity(!now ? 100 : night.leds == "off" ? 0 : kDimmed);
-    const int new_limit = now ? night.volume : -1;
     if (new_limit == limit) {
         return;  // from here on the keys win
     }

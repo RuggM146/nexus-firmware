@@ -6,6 +6,7 @@
 #include <driver/i2s_std.h>
 #include <esp_idf_version.h>
 
+#include <atomic>
 #include <vector>
 #include <string>
 #include <functional>
@@ -30,6 +31,8 @@ public:
     virtual ~AudioCodec();
     
     virtual void SetOutputVolume(int volume);
+    // false: from here on the volume is for a while only, the one saved for the next start stays
+    void SaveOutputVolume(bool save) { save_volume_ = save; }
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);
@@ -63,6 +66,7 @@ protected:
     int output_channels_ = 1;
     int output_volume_ = 70;
     float input_gain_ = 0.0;
+    std::atomic<bool> save_volume_ = true;
 
     virtual int Read(int16_t* dest, int samples) = 0;
     virtual int Write(const int16_t* data, int samples) = 0;

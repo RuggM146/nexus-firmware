@@ -30,6 +30,9 @@ public:
     void SetBrightness(uint8_t default_brightness, uint8_t low_brightness);
     // Percent of every colour shown from now on, 0 = dark: for the night
     void SetIntensity(int percent);
+    // The light before an alarm: over the lights of the idle state and of the music, and at full strength
+    // also in the night. Black = none
+    void SetDawn(StripColor color);
     void SetAllColor(StripColor color);
     void SetSingleColor(uint8_t index, StripColor color);
     void SetMultiColors(const std::vector<StripColor>& colors);
@@ -59,6 +62,7 @@ private:
     int        scroll_offset_   = 0;
 
     std::atomic<int> intensity_ = 100;
+    std::atomic<int> dawn_ = 0;              // 0xRRGGBB
     std::atomic<int> color_, speak_color_;  // 0xRRGGBB
     std::atomic<int64_t> activated_until_ = 0;
     int breathe_step_ = 0;
@@ -71,6 +75,7 @@ private:
     void Rainbow(StripColor low, StripColor high, int interval_ms);
     void FadeOut(int interval_ms);
     void ShowColors();
+    bool DawnIsSeen() const;
     void Listen();
     void Think();
     void Speak();

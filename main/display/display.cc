@@ -38,8 +38,8 @@ bool Display::SetEmotion(const char* emotion) {
 }
 
 void Display::SetChatMessage(const char* role, const char* content) {
-    ESP_LOGW(TAG, "Role:%s", role);
-    ESP_LOGW(TAG, "     %s", content);
+    // No screen. Not the text: it may be a reminder or something remembered
+    ESP_LOGI(TAG, "%s: %u bytes", role, (unsigned)strlen(content));
 }
 
 void Display::ClearChatMessages() {

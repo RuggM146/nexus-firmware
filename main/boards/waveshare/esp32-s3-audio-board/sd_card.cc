@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_rom_crc.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
@@ -247,22 +248,10 @@ static bool ReadMode(const std::string& shuffle, const std::string& repeat, Play
            (repeat.empty() || repeat == "one" || repeat == "all" || repeat == "off");
 }
 
-static Result Play(const std::string& title, const std::string& artist, const std::string& playlist,
-                   const Playlist::Mode& mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!Mount()) {
-        return {false, kNoCard};
-    }
-    ReadSongs();
-    if (songs_.empty()) {
-        return {false, "La microSD c'è, ma nella cartella Musica non ci sono file MP3."};
-    }
-    std::string queue;  // one per line
-    int count = 0;
-    auto add = [&](std::string_view path) {
-        queue.append(path) += '\n';
-        count++;
-    };
+// With mutex_ held and the songs read: the paths of those asked for, one per line
+static std::string Find(const std::string& title, const std::string& artist, const std::string& playlist) {
+    std::string queue;
+    auto add = [&](std::string_view path) { queue.append(path) += '\n'; };
     if (!title.empty()) {
         // One song: the closest name, by that artist if the names tell. "Caruso" may be
         // both in the artist's folder and in a playlist: play it once.
@@ -288,6 +277,32 @@ static Result Play(const std::string& title, const std::string& artist, const st
             }
         });
     }
+    return queue;
+}
+
+std::string FindSong(const std::string& name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!Mount()) {
+        return "";
+    }
+    ReadSongs();
+    Playlist found(esp_random);
+    found.Set(Find(name, "", ""), {.shuffle = true, .repeat = {}});
+    return found.Current();
+}
+
+static Result Play(const std::string& title, const std::string& artist, const std::string& playlist,
+                   const Playlist::Mode& mode) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!Mount()) {
+        return {false, kNoCard};
+    }
+    ReadSongs();
+    if (songs_.empty()) {
+        return {false, "La microSD c'è, ma nella cartella Musica non ci sono file MP3."};
+    }
+    std::string queue = Find(title, artist, playlist);
+    const int count = std::count(queue.begin(), queue.end(), '\n');
     if (count == 0) {
         return {false, "Non trovata sulla microSD."};
     }
@@ -378,9 +393,6 @@ static ReturnValue List() {
     close_folder();
     return list.empty() ? std::string("Nella cartella Musica della microSD non ci sono file MP3.") : list;
 }
-
-static constexpr const char* kPlaysAfterwards =
-    " Parte appena finisci di parlare: rispondi con pochissime parole e senza domande.";
 
 void AddSdMusicTools() {
     auto& mcp = McpServer::GetInstance();

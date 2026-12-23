@@ -27,5 +27,11 @@ struct SdInfo {
 SdInfo ReadSdInfo();
 // Nexus/backup.json: a copy of the user's data, if there is a card
 void WriteSdBackup(const std::string& json);
+// The path of a song by its title, artist or playlist, "" = any: one at random if there are more.
+// "" if there is none. The first time it reads the whole card, which takes seconds.
+std::string FindSong(const std::string& name);
+// For the answer of a tool that starts a sound
+static constexpr const char* kPlaysAfterwards =
+    " Parte appena finisci di parlare: rispondi con pochissime parole e senza domande.";
 
 #endif

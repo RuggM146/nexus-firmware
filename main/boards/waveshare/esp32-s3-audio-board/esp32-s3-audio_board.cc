@@ -140,7 +140,7 @@ private:
                     if (pressed & IO_EXPANDER_PIN_NUM_10) {
                         if (Application::alarm_ringing) {
                             Application::GetInstance().StopAlarm();
-                        } else {
+                        } else if (Application::GetInstance().InConversation() || !PutOutDawn()) {
                             Application::GetInstance().ToggleChatState();
                         }
                     }

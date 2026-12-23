@@ -6,6 +6,8 @@
 
 // Every second, with the clock set and no alarm ringing
 void UpdateNight();
+// The loudest volume of the night in force now, -1 = it is day
+int NightLimit();
 void AddNightTool();
 
 #endif  // NIGHT_H

@@ -7,6 +7,7 @@
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
+#include "notify/sleep_sound.h"
 #include "settings.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
@@ -776,7 +777,7 @@ void Application::InitializeProtocol() {
                         } else {
 #ifdef CONFIG_IDLE_AFTER_SPEAKING
                             // Listen briefly for an answer, longer when the reply asked something
-                            follow_up_ms_ = last_reply_is_question_ ? 5000 : 2000;
+                            follow_up_ms_ = last_reply_is_question_ || long_follow_up_ ? 5000 : 2000;
 #endif
                             SetDeviceState(kDeviceStateListening);
                         }
@@ -792,7 +793,8 @@ void Application::InitializeProtocol() {
                     if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                         glyphs.clear();
                     }
-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    // Never the words: they may be a reminder or something remembered
+                    ESP_LOGI(TAG, "<< %u bytes", (unsigned)strlen(text->valuestring));
                     Schedule([this, display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         auto end = message.find_last_not_of(" \t\r\n\"'\u00bb)");
@@ -811,7 +813,7 @@ void Application::InitializeProtocol() {
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                     glyphs.clear();
                 }
-                ESP_LOGI(TAG, ">> %s", text->valuestring);
+                ESP_LOGI(TAG, ">> %u bytes", (unsigned)strlen(text->valuestring));
                 Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     ReplyIsComing();
@@ -1011,6 +1013,7 @@ void Application::HandleToggleChatEvent() {
         silent_seconds_ = 0;  // the server has 3 s to say that it stopped, see CheckServerIsAlive
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening ||
                (state == kDeviceStateConnecting && asking_)) {
+        asking_ = false;
         protocol_->CloseAudioChannel();
         audio_service_.ResetDecoder();
         SetDeviceState(kDeviceStateIdle);  // a dead channel does not tell that it closed
@@ -1236,6 +1239,9 @@ void Application::HandleStateChangedEvent() {
     if (new_state != kDeviceStateListening) {
         follow_up_ms_ = 0;
     }
+    if (new_state != kDeviceStateSpeaking && new_state != kDeviceStateConnecting) {
+        long_follow_up_ = false;
+    }
     if (new_state != kDeviceStateSpeaking) {
         radio_on_ = false;
         SaysItsName(false);
@@ -1260,7 +1266,7 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
-            if (server_failed_.exchange(false)) {
+            if (server_failed_.exchange(false) && !asking_) {
                 ReportServerFailure();
             }
             PlaySong();
@@ -1495,6 +1501,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         return;
     }
     song_playing_ = audio_url[0] == '/';
+    sleep_sound_ = audio_url.starts_with(kSleepSoundPath);
 
     audio_service_.ResetDecoder();
     uint32_t playback_id = ++notification_playback_id_;
@@ -1654,7 +1661,7 @@ void Application::PlaySong() {
     {
         std::lock_guard<std::mutex> lock(music_mutex_);
         song = music_.Current();
-        start = new_song_ ? 0 : notify_player_.song_position();
+        start = new_song_ ? 0 : song_start_;
         new_song_ = false;
     }
     if (!song.empty()) {
@@ -1663,7 +1670,11 @@ void Application::PlaySong() {
 }
 
 void Application::StopNotification() {
+    if (song_playing_) {
+        song_start_ = notify_player_.song_position();  // an alarm may play another one meanwhile
+    }
     song_playing_ = false;
+    sleep_sound_ = false;
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
@@ -1680,11 +1691,11 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
-    bool song = song_playing_;
+    const bool song = song_playing_, sleep_sound = sleep_sound_;
     StopNotification();
     std::lock_guard<std::mutex> lock(music_mutex_);
     if (song && !new_song_) {  // or the user has just chosen another one
-        if (!music_.SongEnded(success)) {
+        if (sleep_sound || !music_.SongEnded(success)) {  // who sleeps wants no other after it
             music_.Clear();
         }
         new_song_ = true;
@@ -1904,7 +1915,21 @@ void Application::PlaySoundAside(const std::string_view& sound) {
 
 void Application::StopAlarm() {
     alarm_ringing = false;
+    if (alarm_song_.exchange(false)) {
+        notify_player_.Stop();
+    }
     audio_service_.ResetDecoder();
+}
+
+bool Application::PlayAlarmSong(const std::string& path) {
+    for (int i = 0; i < 50 && notify_player_.IsBusy(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));  // the song before this one may still be closing its file
+    }
+    return InMainTask([this, path]() {
+        alarm_song_ = alarm_ringing && GetDeviceState() == kDeviceStateIdle &&
+                      notify_player_.Start(path, {}, ++notification_playback_id_, nullptr, nullptr);
+        return alarm_song_ ? AskResult::kAsked : AskResult::kBusy;
+    }) == AskResult::kAsked;
 }
 
 // Three red flashes and a voice: without them a lost call looks like a board that did not hear
@@ -1914,19 +1939,42 @@ void Application::ReportServerFailure() {
     PlaySoundAside(Lang::Sounds::OGG_OFFLINE);
 }
 
-Application::AskResult Application::AskAfterAlarm(const std::string_view& question, bool morning) {
-    auto in_main_task = [this](std::function<AskResult()> step) {
-        auto result = std::make_shared<std::promise<AskResult>>();
-        Schedule([step = std::move(step), result]() { result->set_value(step()); });
-        return result->get_future().get();
-    };
-    auto result = in_main_task([this]() {
-        auto state = GetDeviceState();
-        if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-            state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
+Application::AskResult Application::InMainTask(std::function<AskResult()> step) {
+    auto result = std::make_shared<std::promise<AskResult>>();
+    Schedule([step = std::move(step), result]() { result->set_value(step()); });
+    return result->get_future().get();
+}
+
+bool Application::InConversation() const {
+    auto state = GetDeviceState();
+    return state == kDeviceStateConnecting || state == kDeviceStateListening ||
+           (state == kDeviceStateSpeaking && !radio_on_);
+}
+
+Application::AskResult Application::OpenChannelToAsk(const cJSON* event) {
+    return InMainTask([this, event]() {
+        if (GetDeviceState() != kDeviceStateConnecting) {  // K2, or the network has gone
+            return asking_.exchange(false) ? AskResult::kNoServer : AskResult::kBusy;
+        }
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        if (!protocol_->IsAudioChannelOpened() && !protocol_->OpenAudioChannel()) {
+            asking_ = false;
+            ChannelNotOpened();
+            server_failed_ = false;  // the caller has something better to say
+            return AskResult::kNoServer;
+        }
+        protocol_->SendNexusEvent(event);
+        return AskResult::kAsked;
+    });
+}
+
+Application::AskResult Application::Ask(const std::string_view& question, const cJSON* event) {
+    auto result = InMainTask([this]() {
+        if (InConversation() || GetDeviceState() == kDeviceStateSpeaking ||
+            GetDeviceState() == kDeviceStateNotifying) {
             return AskResult::kBusy;  // the user is already doing something else
         }
-        if (state != kDeviceStateIdle || !protocol_) {
+        if (GetDeviceState() != kDeviceStateIdle || !protocol_) {
             return AskResult::kNoServer;
         }
         asking_ = true;
@@ -1936,20 +1984,10 @@ Application::AskResult Application::AskAfterAlarm(const std::string_view& questi
     if (result != AskResult::kAsked) {
         return result;
     }
-    result = in_main_task([this, morning]() {
-        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-        if (!protocol_->IsAudioChannelOpened() && !protocol_->OpenAudioChannel()) {
-            asking_ = false;
-            ChannelNotOpened();
-            server_failed_ = false;  // the caller has something better to say
-            return AskResult::kNoServer;
-        }
-        protocol_->SendAlarmAsked(morning);
-        return AskResult::kAsked;
-    });
+    result = OpenChannelToAsk(event);
     if (result == AskResult::kAsked) {
         PlaySound(question);
-        in_main_task([this]() {
+        InMainTask([this]() {
             asking_ = false;
             if (GetDeviceState() == kDeviceStateConnecting) {  // or K2 has ended it
                 play_popup_on_listening_ = false;
@@ -1960,6 +1998,56 @@ Application::AskResult Application::AskAfterAlarm(const std::string_view& questi
         });
     }
     return result;
+}
+
+Application::AskResult Application::LetServerSpeak(const std::string_view& chime, const cJSON* event) {
+    auto result = InMainTask([this]() {
+        if (InConversation() || alarm_ringing) {
+            return AskResult::kBusy;
+        }
+        if (GetDeviceState() == kDeviceStateNotifying) {
+            HoldMusic();
+            StopNotification();
+        } else if (GetDeviceState() == kDeviceStateSpeaking) {
+            EndAnswer();  // the radio
+        }
+        if (GetDeviceState() != kDeviceStateIdle || !protocol_) {
+            return AskResult::kNoServer;
+        }
+        asking_ = true;
+        SetDeviceState(kDeviceStateConnecting);
+        return AskResult::kAsked;
+    });
+    if (result != AskResult::kAsked) {
+        return result;
+    }
+    if (!chime.empty()) {
+        PlaySound(chime);
+    }
+    result = OpenChannelToAsk(event);
+    if (result != AskResult::kAsked) {
+        return result;
+    }
+    InMainTask([this]() {
+        listening_mode_ = GetDefaultListeningMode();
+        play_popup_on_listening_ = false;
+        long_follow_up_ = true;
+        return AskResult::kAsked;
+    });
+    // The server takes up to 10 s to make the voice; an old one does not know the event
+    for (int i = 0; i < 150 && GetDeviceState() == kDeviceStateConnecting; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return InMainTask([this]() {
+        const bool k2 = !asking_.exchange(false);
+        if (GetDeviceState() == kDeviceStateConnecting) {
+            ESP_LOGW(TAG, "The server did not answer the event");
+            protocol_->CloseAudioChannel();
+            SetDeviceState(kDeviceStateIdle);
+        }
+        server_failed_ = false;  // the caller has something better to say
+        return k2 ? AskResult::kBusy : GetDeviceState() != kDeviceStateIdle ? AskResult::kAsked : AskResult::kNoServer;
+    });
 }
 
 void Application::ChannelNotOpened() {

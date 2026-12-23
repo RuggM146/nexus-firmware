@@ -1,6 +1,7 @@
 #include "alarms.h"
 
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <mutex>
 #include <string_view>
@@ -14,16 +15,19 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
+#include "cjson_utils.h"
 #include "config.h"
 #include "led/circular_strip.h"
 #include "mcp_server.h"
 #include "night.h"
 #include "rtc_clock.h"
+#include "sd_card.h"
 #include "settings.h"
 
 #define TAG "Alarms"
 
 static constexpr int kRingSeconds = 120;
+static constexpr StripColor kDawn = {255, 140, 40};
 static constexpr int kMorningVolume = 40;  // the most, for the question after the alarm
 static constexpr const char* kClockNotReady = "L'orologio della scheda non è ancora pronto: riprova tra poco.";
 
@@ -89,6 +93,12 @@ static std::string Describe(const Alarm& alarm) {
     if (!alarm.label.empty()) {
         text += " \"" + alarm.label + "\"";
     }
+    if (alarm.gradual) {
+        text += ", graduale con la luce";
+    }
+    if (alarm.sound == "song") {
+        text += ", con una canzone" + (alarm.song.empty() ? "" : " (" + alarm.song + ")");
+    }
     if (!alarm.on) {
         text += ", spenta";
     } else if (ClockIsSet()) {
@@ -147,48 +157,65 @@ Result DeleteAlarm(int id) {
 
 // ---- ringing
 
-// Loud or soft for a while. With `keep_keys` a volume chosen with the keys meanwhile stays: not after
-// an alarm, or softening the ring would leave Nexus at 90 for good
-class VolumeForNow {
-public:
-    VolumeForNow(int volume, bool keep_keys)
-        : saved_(Codec()->output_volume()), now_(volume), keep_keys_(keep_keys) {
-        Codec()->SetOutputVolume(volume);
-        Settings("audio", true).SetInt("output_volume", saved_);  // if the power goes
-    }
-    ~VolumeForNow() {
-        if (!keep_keys_ || Codec()->output_volume() == now_) {
-            Codec()->SetOutputVolume(saved_);
-        }
-    }
+static AudioCodec* Codec() { return Board::GetInstance().GetAudioCodec(); }
 
-private:
-    int saved_, now_;
-    bool keep_keys_;
-    static AudioCodec* Codec() { return Board::GetInstance().GetAudioCodec(); }
+VolumeForNow::VolumeForNow(int volume, bool keep_keys)
+    : saved_(Codec()->output_volume()), now_(volume), keep_keys_(keep_keys) {
+    Codec()->SaveOutputVolume(false);
+    Codec()->SetOutputVolume(volume);
+}
+
+VolumeForNow::~VolumeForNow() {
+    const int volume = Codec()->output_volume();
+    Codec()->SaveOutputVolume(true);
+    Codec()->SetOutputVolume(keep_keys_ && volume != now_ ? volume : saved_);
+}
+
+void VolumeForNow::Set(int volume) {
+    if (volume != now_ && Codec()->output_volume() == now_) {
+        now_ = volume;
+        Codec()->SetOutputVolume(volume);
+    }
+}
+
+static CircularStrip* Strip() { return static_cast<CircularStrip*>(Board::GetInstance().GetLed()); }
+
+static std::atomic<int64_t> dawn_of_ = 0;  // the ring (UTC) whose light is on
+static std::atomic<int64_t> put_out_ = 0;  // the ring whose light the user does not want
+
+struct Call {  // what rings now: a timer, or one or more alarms
+    std::string sound = "classic", song;
+    bool ask = false;
+    bool gradual = false;
 };
 
-static void Ring(const std::string& sound, int volume, bool ask) {
+static void Ring(const Call& call, int volume) {
     auto& app = Application::GetInstance();
     for (int i = 0; i < 50 && app.GetDeviceState() == kDeviceStateSpeaking; i++) {
         vTaskDelay(pdMS_TO_TICKS(200));  // an answer may end, a radio would not
     }
-    app.alarm_asks = ask;
+    app.alarm_asks = call.ask;
     app.alarm_ringing = true;
     app.MakeRoomForAlarm();
     vTaskDelay(pdMS_TO_TICKS(100));  // the change of state repaints the LEDs and empties the sounds
-    auto led = static_cast<CircularStrip*>(Board::GetInstance().GetLed());
-    led->Blink({255, 80, 0}, 300);
-    VolumeForNow loud(volume, false);
+    auto led = Strip();
+    dawn_of_ = 0;  // from here on K2 stops the sound
+    if (call.gradual) {
+        led->SetDawn(kDawn);
+    } else {
+        led->Blink({255, 80, 0}, 300);
+    }
+    VolumeForNow loud(call.gradual ? RisingVolume(volume, 0) : volume, false);
     // So loud, the alarm overloaded the microphone and "Nexus" was not heard over it
-    auto codec = Board::GetInstance().GetAudioCodec();
+    auto codec = Codec();
     codec->SetInputGain(AUDIO_INPUT_GAIN - 18);
-    const auto& ogg = sound == "soft" ? Lang::Sounds::OGG_ALARM_SOFT
-                    : sound == "medium" ? Lang::Sounds::OGG_ALARM_MEDIUM : Lang::Sounds::OGG_ALARM;
-    const TickType_t period = pdMS_TO_TICKS(sound == "soft" ? 8500 : sound == "medium" ? 4500 : 2000);
+    std::string song = call.sound == "song" ? FindSong(call.song) : "";
+    const auto& ogg = call.sound == "soft" ? Lang::Sounds::OGG_ALARM_SOFT
+                    : call.sound == "medium" ? Lang::Sounds::OGG_ALARM_MEDIUM : Lang::Sounds::OGG_ALARM;
+    const TickType_t period = pdMS_TO_TICKS(call.sound == "soft" ? 8500 : call.sound == "medium" ? 4500 : 2000);
     const TickType_t start = xTaskGetTickCount();
     TickType_t played = start - period;
-    bool was_idle = false;
+    bool was_idle = false, song_tried = false;
     // Until K2, the panel or the wake word
     while (app.alarm_ringing && xTaskGetTickCount() - start < pdMS_TO_TICKS(kRingSeconds * 1000)) {
         bool idle = app.GetDeviceState() == kDeviceStateIdle;
@@ -196,19 +223,74 @@ static void Ring(const std::string& sound, int volume, bool ask) {
             break;
         }
         was_idle = idle;
-        if (xTaskGetTickCount() - played >= period) {
+        if (call.gradual) {
+            loud.Set(RisingVolume(volume, pdTICKS_TO_MS(xTaskGetTickCount() - start) / 1000));
+        }
+        if (!song.empty() && !app.AlarmSongPlays()) {
+            // Again when it is over. One that does not even last 3 seconds cannot be read
+            const bool broken = song_tried && xTaskGetTickCount() - played < pdMS_TO_TICKS(3000);
+            song_tried = true;
             played = xTaskGetTickCount();
-            app.PlaySound(ogg);  // comes back a second before the end, or at once if it is stopped
+            if (broken || !app.PlayAlarmSong(song)) {
+                ESP_LOGW(TAG, "The song does not play");
+                song.clear();
+                played -= period;
+            }
+        } else if (song.empty() && xTaskGetTickCount() - played >= period) {
+            played = xTaskGetTickCount();
+            if (call.gradual) {
+                app.PlaySoundAside(ogg);  // meanwhile the volume grows
+            } else {
+                app.PlaySound(ogg);  // comes back a second before the end, or at once if it is stopped
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     if (app.alarm_ringing && app.GetDeviceState() == kDeviceStateIdle) {
         ESP_LOGI(TAG, "Nobody stopped it");
         app.StopAlarm();
+    } else if (app.AlarmSongPlays()) {
+        app.StopAlarm();
     }
     app.alarm_ringing = false;
     codec->SetInputGain(AUDIO_INPUT_GAIN);
+    led->SetDawn({});
     led->OnStateChanged();
+}
+
+// ---- the light before a gradual alarm. Every second it is worked out from the time alone: it goes on
+// after a restart, and an alarm set a few minutes ahead starts from where it should be.
+
+bool PutOutDawn() {
+    if (dawn_of_ == 0 || put_out_ == dawn_of_) {
+        return false;
+    }
+    put_out_ = dawn_of_.load();
+    Strip()->SetDawn({});
+    return true;
+}
+
+static void UpdateDawn(int64_t utc, int offset) {
+    int64_t next = 0;
+    for (const auto& alarm : GetAlarms()) {
+        if (!alarm.on || !alarm.gradual || (alarm.days == 0 && alarm.at == 0)) {
+            continue;
+        }
+        const int64_t rings = alarm.days == 0 ? ToUtc(alarm.at, offset)
+                                              : NextRepeatedUtc(alarm.hour, alarm.minute, alarm.days, utc, offset);
+        next = rings > utc && (next == 0 || rings < next) ? rings : next;
+    }
+    const int level = next == 0 ? 0 : DawnLevel(next - utc);
+    if (level > 0 && dawn_of_ != next) {
+        ESP_LOGI(TAG, "Light before the alarm, %d s to go", (int)(next - utc));
+    }
+    dawn_of_ = level > 0 ? next : 0;
+    if (dawn_of_ != 0 && Application::GetInstance().InConversation()) {
+        PutOutDawn();  // "Nexus"
+    }
+    auto part = [level](int full) { return static_cast<uint8_t>((full * level + 127) / 255); };
+    Strip()->SetDawn(put_out_ == dawn_of_ ? StripColor{} : StripColor{part(kDawn.red), part(kDawn.green),
+                                                                     part(kDawn.blue)});
 }
 
 // "Sono le sette e trenta", from the board's own voice clips
@@ -238,7 +320,7 @@ static void SayTime() {
     }
 }
 
-static void WaitForSilence() {
+void WaitForSilence() {
     auto& audio = Application::GetInstance().GetAudioService();
     for (int i = 0; i < 100 && !audio.IsPlaybackIdle(); i++) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -255,7 +337,10 @@ static void AskForTheMorning() {
     }
     int hour = time(nullptr) % kDay / 3600;
     bool morning = hour >= 4 && hour < 13;
-    auto asked = app.AskAfterAlarm(morning ? Lang::Sounds::OGG_MORNING : Lang::Sounds::OGG_MORNING_ASK, morning);
+    CJsonUniquePtr event(cJSON_CreateObject());
+    cJSON_AddStringToObject(event.get(), "event", "alarm_asked");
+    cJSON_AddBoolToObject(event.get(), "morning", morning);
+    auto asked = app.Ask(morning ? Lang::Sounds::OGG_MORNING : Lang::Sounds::OGG_MORNING_ASK, event.get());
     if (asked == Application::AskResult::kNoServer) {
         SayTime();
         app.PlaySound(Lang::Sounds::OGG_MORNING_OFFLINE);
@@ -288,8 +373,8 @@ static void AlarmTask(void*) {
             done = std::max(utc - kLateSeconds, done);
             first = false;
         }
-        bool ring = false, ask = false, repeated = false, changed = false;
-        std::string sound;
+        bool ring = false, repeated = false, changed = false;
+        Call call;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (old_offset != offset && old_offset != 0 && offset != 0) {
@@ -320,10 +405,12 @@ static void AlarmTask(void*) {
             changed |= once && (rings || alarm.at <= now);  // to be switched off, or worked out
             if (rings) {
                 ESP_LOGI(TAG, "Alarm %d", alarm.id);
+                call.gradual = alarm.gradual && (!ring || call.gradual);  // one that is not decides for all
                 ring = true;
-                ask |= alarm.morning;
+                call.ask |= alarm.morning;
                 repeated |= !once;
-                sound = alarm.sound;
+                call.sound = alarm.sound;
+                call.song = alarm.song;
             }
         }
         if (changed) {
@@ -345,17 +432,18 @@ static void AlarmTask(void*) {
             Settings("alarms", true).SetInt("rung", utc);
         }
         if (ring) {
-            Ring(sound, GetDoc().settings.alarm_volume, ask);
-            if (ask) {
+            Ring(call, GetDoc().settings.alarm_volume);
+            if (call.ask) {
                 AskForTheMorning();
             }
+            continue;
         }
+        UpdateDawn(utc, offset);
     }
 }
 
-static void AddAlarmTools() {
-    auto& mcp = McpServer::GetInstance();
-    mcp.AddTool("self.alarm.set_timer",
+static void AddTimerTool() {
+    McpServer::GetInstance().AddTool("self.alarm.set_timer",
         "Start a countdown timer, e.g. \"timer di 10 minuti\", \"timer per la pasta di 9 minuti\" "
         "(label: pasta). The board rings when it ends, even without the server. Tell the user when "
         "it will ring.",
@@ -364,15 +452,23 @@ static void AddAlarmTools() {
         [](const PropertyList& properties) -> ReturnValue {
             return AddTimer(properties["seconds"].value<int>(), properties["label"].value<std::string>());
         });
+}
+
+static void AddAlarmTools() {
+    auto& mcp = McpServer::GetInstance();
     mcp.AddTool("self.alarm.set_alarm",
         "Set an alarm clock at a local time, e.g. \"svegliami alle 7\". The board rings even without "
         "the server. days: empty = only once, at the next occurrence; \"tutti\" = every day; or a list "
-        "from lun,mar,mer,gio,ven,sab,dom, e.g. \"lun,mar,mer,gio,ven\". sound: classic, medium or "
-        "soft (gentle).",
+        "from lun,mar,mer,gio,ven,sab,dom, e.g. \"lun,mar,mer,gio,ven\". sound: classic, medium, soft "
+        "(gentle) or song = a song of the memory card; then song is its title or artist, empty = any. "
+        "gradual: 10 minutes of light that grows, then a sound that grows, e.g. \"svegliami piano\", "
+        "\"con la luce\".",
         PropertyList({Property("hour", kPropertyTypeInteger, 0, 23),
                       Property("minute", kPropertyTypeInteger, 0, 0, 59),
                       Property("days", kPropertyTypeString, std::string()),
                       Property("sound", kPropertyTypeString, std::string("classic")),
+                      Property("song", kPropertyTypeString, std::string()).SetMaxLength(kMaxSong),
+                      Property("gradual", kPropertyTypeBoolean, false),
                       Property("label", kPropertyTypeString, std::string()).SetMaxLength(60)}),
         [](const PropertyList& properties) -> ReturnValue {
             auto sound = properties["sound"].value<std::string>();
@@ -380,14 +476,16 @@ static void AddAlarmTools() {
             if (days < 0) {
                 return std::string("Giorni non capiti: usa lun,mar,mer,gio,ven,sab,dom oppure tutti.");
             }
-            if (sound != "classic" && sound != "medium" && sound != "soft") {
-                return std::string("Suono non valido: classic, medium o soft.");
+            if (sound != "classic" && sound != "medium" && sound != "soft" && sound != "song") {
+                return std::string("Suono non valido: classic, medium, soft o song.");
             }
             return Save(0, [&](Alarm& alarm) -> std::string {
                 alarm.hour = properties["hour"].value<int>();
                 alarm.minute = properties["minute"].value<int>();
                 alarm.days = days;
                 alarm.sound = sound;
+                alarm.song = sound == "song" ? properties["song"].value<std::string>() : "";
+                alarm.gradual = properties["gradual"].value<bool>();
                 alarm.label = properties["label"].value<std::string>();
                 return "";
             }).text;
@@ -445,5 +543,6 @@ static void AddAlarmTools() {
 void StartAlarms() {
     LoadTimers();
     xTaskCreate(AlarmTask, "alarms", 4096 * 2, nullptr, 3, nullptr);
+    AddTimerTool();
     AddAlarmTools();
 }

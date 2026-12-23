@@ -60,7 +60,7 @@ bool WebsocketProtocol::SendText(const std::string& text) {
     }
 
     if (!websocket_->Send(text)) {
-        ESP_LOGE(TAG, "Failed to send text: %s", text.c_str());
+        ESP_LOGE(TAG, "Failed to send text, %u bytes", (unsigned)text.size());  // it may be private
         SetError(Lang::Strings::SERVER_ERROR);
         return false;
     }

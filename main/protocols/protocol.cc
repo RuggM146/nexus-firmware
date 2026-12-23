@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "assets.h"
+#include "cjson_utils.h"
 
 #include <esp_log.h>
 
@@ -116,10 +117,14 @@ void Protocol::SendMcpMessage(const std::string& payload) {
     SendText(message);
 }
 
-void Protocol::SendAlarmAsked(bool morning) {
-    SendText("{\"session_id\":\"" + session_id_ +
-             "\",\"type\":\"nexus\",\"event\":\"alarm_asked\",\"morning\":" +
-             (morning ? "true}" : "false}"));
+void Protocol::SendNexusEvent(const cJSON* event) {
+    CJsonUniquePtr message(cJSON_Duplicate(event, true));
+    cJSON_AddStringToObject(message.get(), "session_id", session_id_.c_str());
+    cJSON_AddStringToObject(message.get(), "type", "nexus");
+    CJsonStringUniquePtr text(cJSON_PrintUnformatted(message.get()));
+    if (text != nullptr) {
+        SendText(text.get());
+    }
 }
 
 bool Protocol::IsTimeout() const {

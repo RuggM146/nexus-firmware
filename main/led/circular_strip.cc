@@ -67,13 +67,29 @@ CircularStrip::~CircularStrip() {
 
 void CircularStrip::SetPixel(int index, StripColor color) {
     // Rounded up: what is lit stays lit
-    auto dim = [this](int value) { return (value * intensity_ + 99) / 100; };
+    const int intensity = DawnIsSeen() ? 100 : intensity_.load();
+    auto dim = [intensity](int value) { return (value * intensity + 99) / 100; };
     led_strip_set_pixel(led_strip_, index, dim(color.red), dim(color.green), dim(color.blue));
 }
 
 void CircularStrip::SetIntensity(int percent) {
     if (intensity_.exchange(percent) != percent) {
         OnStateChanged();  // what is lit now changes too
+    }
+}
+
+bool CircularStrip::DawnIsSeen() const {
+    auto state = Application::GetInstance().GetDeviceState();
+    return dawn_ != 0 && (state == kDeviceStateIdle || state == kDeviceStateNotifying ||
+                          state == kDeviceStateStarting || state == kDeviceStateActivating ||
+                          state == kDeviceStateWifiConfiguring);  // so it stays for days without a router
+}
+
+void CircularStrip::SetDawn(StripColor color) {
+    const int rgb = color.red << 16 | color.green << 8 | color.blue;
+    const bool seen = DawnIsSeen();
+    if (dawn_.exchange(rgb) != rgb && (seen || DawnIsSeen())) {
+        OnStateChanged();
     }
 }
 
@@ -298,6 +314,14 @@ void CircularStrip::SetBrightness(uint8_t default_brightness, uint8_t low_bright
 void CircularStrip::OnStateChanged() {
     auto& app = Application::GetInstance();
     auto device_state = app.GetDeviceState();
+    if (const int rgb = dawn_; rgb != 0 && DawnIsSeen()) {
+        SetAllColor({static_cast<uint8_t>(rgb >> 16), static_cast<uint8_t>(rgb >> 8), static_cast<uint8_t>(rgb)});
+        return;
+    }
+    if (device_state == kDeviceStateNotifying && app.SleepSoundPlays()) {
+        FadeOut(50);  // dark, also with the microphone off
+        return;
+    }
     if (app.GetAudioService().IsMicrophoneOff() &&
         (device_state == kDeviceStateIdle || device_state == kDeviceStateSpeaking ||
          device_state == kDeviceStateNotifying)) {
