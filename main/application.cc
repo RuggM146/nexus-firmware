@@ -18,6 +18,7 @@
 #include <cJSON.h>
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <limits>
 
 #define TAG "Application"
@@ -951,7 +952,8 @@ void Application::HandleToggleChatEvent() {
         AbortSpeaking(kAbortReasonNone);
         audio_service_.ResetDecoder();
         silent_seconds_ = 0;  // the server has 3 s to say that it stopped, see CheckServerIsAlive
-    } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+    } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening ||
+               (state == kDeviceStateConnecting && asking_)) {
         protocol_->CloseAudioChannel();
         audio_service_.ResetDecoder();
         SetDeviceState(kDeviceStateIdle);  // a dead channel does not tell that it closed
@@ -1034,6 +1036,11 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    if (alarm_ringing && alarm_asks) {
+        StopAlarm();  // the question comes next, no need to call twice
+        audio_service_.EnableWakeWordDetection(true);  // it stopped itself
+        return;
+    }
     if (!protocol_) {
         ReportServerFailure();
         retry_version_check_ = true;
@@ -1176,6 +1183,10 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
+            if (asking_) {
+                audio_service_.EnableWakeWordDetection(false);
+                break;
+            }
             // Connecting takes 2 s or more: beep and listen from now, the words wait in the queue
             while (audio_service_.PopPacketFromSendQueue())
                 ;
@@ -1678,6 +1689,54 @@ void Application::ReportServerFailure() {
     ESP_LOGW(TAG, "No server: telling the user");
     Board::GetInstance().GetLed()->BlinkError();
     PlaySoundAside(Lang::Sounds::OGG_OFFLINE);
+}
+
+Application::AskResult Application::AskAfterAlarm(const std::string_view& question, bool morning) {
+    auto in_main_task = [this](std::function<AskResult()> step) {
+        auto result = std::make_shared<std::promise<AskResult>>();
+        Schedule([step = std::move(step), result]() { result->set_value(step()); });
+        return result->get_future().get();
+    };
+    auto result = in_main_task([this]() {
+        auto state = GetDeviceState();
+        if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+            state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
+            return AskResult::kBusy;  // the user is already doing something else
+        }
+        if (state != kDeviceStateIdle || !protocol_) {
+            return AskResult::kNoServer;
+        }
+        asking_ = true;
+        SetDeviceState(kDeviceStateConnecting);
+        return AskResult::kAsked;
+    });
+    if (result != AskResult::kAsked) {
+        return result;
+    }
+    result = in_main_task([this, morning]() {
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        if (!protocol_->IsAudioChannelOpened() && !protocol_->OpenAudioChannel()) {
+            asking_ = false;
+            ChannelNotOpened();
+            server_failed_ = false;  // the caller has something better to say
+            return AskResult::kNoServer;
+        }
+        protocol_->SendAlarmAsked(morning);
+        return AskResult::kAsked;
+    });
+    if (result == AskResult::kAsked) {
+        PlaySound(question);
+        in_main_task([this]() {
+            asking_ = false;
+            if (GetDeviceState() == kDeviceStateConnecting) {  // or K2 has ended it
+                play_popup_on_listening_ = false;
+                follow_up_ms_ = 8000;  // more than usual, for who has just woken up
+                SetListeningMode(GetDefaultListeningMode());  // it waits for the end of the question
+            }
+            return AskResult::kAsked;
+        });
+    }
+    return result;
 }
 
 void Application::ChannelNotOpened() {

@@ -71,6 +71,8 @@ public:
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
+    // Nexus: the board has asked the question of the morning with its own voice
+    void SendAlarmAsked(bool morning);
 
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;

@@ -116,6 +116,12 @@ void Protocol::SendMcpMessage(const std::string& payload) {
     SendText(message);
 }
 
+void Protocol::SendAlarmAsked(bool morning) {
+    SendText("{\"session_id\":\"" + session_id_ +
+             "\",\"type\":\"nexus\",\"event\":\"alarm_asked\",\"morning\":" +
+             (morning ? "true}" : "false}"));
+}
+
 bool Protocol::IsTimeout() const {
     const int kTimeoutSeconds = 120;
     auto now = std::chrono::steady_clock::now();

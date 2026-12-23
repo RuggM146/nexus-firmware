@@ -6,6 +6,10 @@
 #include "button.h"
 #include "config.h"
 #include "sd_card.h"
+#include "alarms.h"
+#include "board_doc.h"
+#include "board_sync.h"
+#include "rtc_clock.h"
 
 #include <esp_log.h>
 #include <algorithm>
@@ -37,12 +41,6 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     esp_io_expander_handle_t io_expander = NULL;
     static constexpr int kLedCount = 7;  // WS2812B ring on this board
-
-    // Alarms and timers live on the board, so they ring even while the server sleeps, and are
-    // saved in NVS. Times are on the board clock, which the version check sets to local time.
-    static constexpr int kMaxAlarms = 10;
-    std::mutex alarms_mutex_;
-    std::vector<int64_t> alarms_;  // sorted
 
     void InitializeI2c() {
         // Initialize I2C peripheral
@@ -264,154 +262,6 @@ private:
         }, "battery", 4096, this, 2, nullptr);
     }
 
-    static std::string FormatTime(int64_t when) {
-        time_t t = when;
-        struct tm tm;
-        gmtime_r(&t, &tm);  // the board clock already holds local time
-        char text[32];
-        strftime(text, sizeof(text), "%d/%m alle %H:%M:%S", &tm);
-        return text;
-    }
-
-    void SaveAlarms() {  // with alarms_mutex_ held
-        std::string list;
-        for (auto when : alarms_) {
-            list += std::to_string(when) + ",";
-        }
-        Settings("alarms", true).SetString("list", list);
-    }
-
-    ReturnValue AddAlarm(int64_t when) {
-        std::lock_guard<std::mutex> lock(alarms_mutex_);
-        if (alarms_.size() >= kMaxAlarms) {
-            return std::string("Ci sono già 10 sveglie e timer: cancellane prima qualcuno.");
-        }
-        alarms_.insert(std::upper_bound(alarms_.begin(), alarms_.end(), when), when);
-        SaveAlarms();
-        return "Fatto: suonerà il " + FormatTime(when);
-    }
-
-    static bool ClockIsSet() {
-        return time(nullptr) > 1700000000;  // the version check sets it a few seconds after boot
-    }
-
-    void Ring() {
-        auto& app = Application::GetInstance();
-        for (int i = 0; i < 50 && app.GetDeviceState() == kDeviceStateSpeaking; i++) {
-            vTaskDelay(pdMS_TO_TICKS(200));  // an answer may end, a radio would not
-        }
-        app.alarm_ringing = true;
-        app.MakeRoomForAlarm();
-        vTaskDelay(pdMS_TO_TICKS(100));  // the change of state repaints the LEDs and empties the sounds
-        auto led = static_cast<CircularStrip*>(GetLed());
-        led->Blink({255, 80, 0}, 300);
-        // Loud whatever the volume of the voice, which stays the saved one if the power goes
-        auto codec = GetAudioCodec();
-        int volume = codec->output_volume();
-        codec->SetOutputVolume(100);
-        Settings("audio", true).SetInt("output_volume", volume);
-        // So loud, the alarm overloaded the microphone and "Nexus" was not heard over it
-        codec->SetInputGain(AUDIO_INPUT_GAIN - 18);
-        bool was_idle = false;
-        for (int i = 0; i < 600 && app.alarm_ringing; i++) {  // a minute, or until K2 or the wake word
-            bool idle = app.GetDeviceState() == kDeviceStateIdle;
-            if (was_idle && !idle) {
-                break;
-            }
-            was_idle = idle;
-            if (i % 20 == 0) {
-                app.PlaySound(Lang::Sounds::OGG_ALARM);
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        app.alarm_ringing = false;
-        codec->SetInputGain(AUDIO_INPUT_GAIN);
-        codec->SetOutputVolume(volume);
-        led->OnStateChanged();
-    }
-
-    void InitializeAlarms() {
-        std::string list = Settings("alarms", false).GetString("list");
-        for (size_t start = 0, end; (end = list.find(',', start)) != std::string::npos; start = end + 1) {
-            alarms_.push_back(strtoll(list.c_str() + start, nullptr, 10));
-        }
-        xTaskCreate([](void* arg) {
-            auto* board = static_cast<CustomBoard*>(arg);
-            while (true) {
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                if (!ClockIsSet() || Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
-                    continue;  // after an update the board restarts, and rings then
-                }
-                int64_t now = time(nullptr);
-                bool ring = false;
-                {
-                    std::lock_guard<std::mutex> lock(board->alarms_mutex_);
-                    bool changed = false;
-                    while (!board->alarms_.empty() && board->alarms_.front() <= now) {
-                        // One missed while the board was off rings only if it is just a little late
-                        ring |= now - board->alarms_.front() < 5 * 60;
-                        board->alarms_.erase(board->alarms_.begin());
-                        changed = true;
-                    }
-                    if (changed) {
-                        board->SaveAlarms();
-                    }
-                }
-                if (ring) {
-                    board->Ring();
-                }
-            }
-        }, "alarms", 4096, this, 3, nullptr);
-
-        auto& mcp = McpServer::GetInstance();
-        mcp.AddTool("self.alarm.set_timer",
-            "Start a countdown timer, e.g. \"timer di 10 minuti\". The board rings when it ends, "
-            "even without the server. Tell the user when it will ring.",
-            PropertyList({Property("seconds", kPropertyTypeInteger, 1, 86400)}),
-            [this](const PropertyList& properties) -> ReturnValue {
-                if (!ClockIsSet()) {
-                    return std::string("L'orologio della scheda non è ancora pronto: riprova tra poco.");
-                }
-                return AddAlarm(time(nullptr) + properties["seconds"].value<int>());
-            });
-        mcp.AddTool("self.alarm.set_alarm",
-            "Set an alarm clock at the next occurrence of a local time, e.g. \"svegliami alle 7\". "
-            "The board rings even without the server.",
-            PropertyList({Property("hour", kPropertyTypeInteger, 0, 23),
-                          Property("minute", kPropertyTypeInteger, 0, 0, 59)}),
-            [this](const PropertyList& properties) -> ReturnValue {
-                if (!ClockIsSet()) {
-                    return std::string("L'orologio della scheda non è ancora pronto: riprova tra poco.");
-                }
-                time_t now = time(nullptr);
-                struct tm tm;
-                gmtime_r(&now, &tm);
-                int64_t midnight = now - (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec);
-                int64_t when = midnight + properties["hour"].value<int>() * 3600 +
-                               properties["minute"].value<int>() * 60;
-                return AddAlarm(when > now ? when : when + 24 * 3600);
-            });
-        mcp.AddTool("self.alarm.list", "List the alarms and timers that are set.", PropertyList(),
-            [this](const PropertyList&) -> ReturnValue {
-                std::lock_guard<std::mutex> lock(alarms_mutex_);
-                if (alarms_.empty()) {
-                    return std::string("Nessuna sveglia o timer.");
-                }
-                std::string list;
-                for (auto when : alarms_) {
-                    list += FormatTime(when) + "; ";
-                }
-                return list;
-            });
-        mcp.AddTool("self.alarm.cancel_all", "Cancel every alarm and timer.", PropertyList(),
-            [this](const PropertyList&) -> ReturnValue {
-                std::lock_guard<std::mutex> lock(alarms_mutex_);
-                alarms_.clear();
-                SaveAlarms();
-                return std::string("Sveglie e timer cancellati.");
-            });
-    }
-
 public:
     CustomBoard() :
         boot_button_(BOOT_BUTTON_GPIO, false, 5000) {
@@ -421,12 +271,16 @@ public:
             SleepUntilCharged();
         }
         InitializeI2c();
+        StartRtc(i2c_bus_);
         InitializeTca9555();
         ApplySdSettings();  // before the Wi-Fi starts and the codec reads its volume
         InitializeButtons();
         InitializeExpanderButtons();  // last: the callbacks use the display and codec
         InitializeServerKeepAwake();
-        InitializeAlarms();
+        LoadDoc();
+        StartAlarms();
+        AddMemoryTools();
+        StartBoardSync();
         InitializeBatteryGuard();
         AddSdMusicTools();
     }
@@ -437,6 +291,8 @@ public:
         json.pop_back();
         return json + ",\"sd_songs\":" + std::to_string(CountSdSongs()) + "}";
     }
+
+    virtual void OnServerTime() override { SaveClockToRtc(); }
 
     virtual Led* GetLed() override {
         static CircularStrip led(BUILTIN_LED_GPIO, kLedCount);

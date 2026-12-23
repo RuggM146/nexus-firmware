@@ -135,6 +135,12 @@ public:
     void StopAlarm();
     // While it rings: no update or restart, and a lower bar for the wake word. Cleared to silence it.
     static inline std::atomic<bool> alarm_ringing = false;
+    // After this alarm comes the question below, also when the wake word stopped it
+    static inline std::atomic<bool> alarm_asks = false;
+    enum class AskResult { kAsked, kNoServer, kBusy };
+    // Calls the server, asks `question` (a sound) and listens to the answer. It waits: never
+    // from the main task.
+    AskResult AskAfterAlarm(const std::string_view& question, bool morning);
     AudioService& GetAudioService() { return audio_service_; }
     
     /**
@@ -179,6 +185,7 @@ private:
     std::atomic<bool> aborted_ = false;
     std::atomic<bool> server_failed_ = false;  // told to the user as soon as the board is idle
     std::atomic<bool> retry_version_check_ = false;
+    bool asking_ = false;  // connecting for AskAfterAlarm: the microphone waits for the question
     std::atomic<int> silent_seconds_ = 0;  // since the server last sent something
     void ReportServerFailure();
     void ChannelNotOpened();
