@@ -10,6 +10,7 @@
 #include "board_doc.h"
 #include "board_sync.h"
 #include "night.h"
+#include "reminders.h"
 #include "sleep_sounds.h"
 #include "rtc_clock.h"
 
@@ -281,6 +282,7 @@ public:
         InitializeServerKeepAwake();
         LoadDoc();
         StartAlarms();
+        AddReminderTools();
         AddMemoryTools();
         AddNightTool();
         StartBoardSync();

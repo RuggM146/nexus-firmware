@@ -20,6 +20,7 @@
 #include "led/circular_strip.h"
 #include "mcp_server.h"
 #include "night.h"
+#include "reminders.h"
 #include "rtc_clock.h"
 #include "sd_card.h"
 #include "settings.h"
@@ -439,6 +440,7 @@ static void AlarmTask(void*) {
             continue;
         }
         UpdateDawn(utc, offset);
+        UpdateReminders(utc, offset);
     }
 }
 

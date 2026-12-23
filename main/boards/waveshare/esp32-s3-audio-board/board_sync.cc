@@ -1,6 +1,7 @@
 #include "board_sync.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -23,6 +24,7 @@
 #include "board_key.h"
 #include "cjson_utils.h"
 #include "ota.h"
+#include "reminders.h"
 #include "rtc_clock.h"
 #include "sd_card.h"
 #include "sleep_sounds.h"
@@ -38,6 +40,9 @@ struct Done {
 };
 static std::deque<Done> done_;
 static std::vector<std::string> results_;  // not yet accepted by the server
+static std::atomic<uint32_t> answers_ = 0;
+
+uint32_t SyncAnswers() { return answers_; }
 
 static std::string SyncUrl() {
     std::string url = Ota().GetCheckVersionUrl();  // https://server/xiaozhi/ota/
@@ -132,6 +137,14 @@ static Result Execute(const std::string& command, const cJSON* args) {
         return SaveAlarm(Inner(args, "alarm"));
     } else if (command == "alarms.delete") {
         return DeleteAlarm(number("id"));
+    } else if (command == "reminders.save") {
+        return SaveReminder(Inner(args, "reminder"));
+    } else if (command == "reminders.delete") {
+        return DeleteReminder(number("id"));
+    } else if (command == "dates.save") {
+        return SaveDate(Inner(args, "date"));
+    } else if (command == "dates.delete") {
+        return DeleteDate(number("id"));
     } else if (command == "memory.save") {
         auto text = cJSON_GetObjectItem(args, "text");
         return SaveMemory(number("id"), cJSON_IsString(text) ? text->valuestring : "");
@@ -246,6 +259,7 @@ static void SyncTask(void*) {
             continue;
         }
         wait_seconds = 5;
+        answers_++;
         results_.clear();
         if (with_doc) {
             sent_rev = rev;
