@@ -778,6 +778,8 @@ void Application::InitializeProtocol() {
 #endif
                             SetDeviceState(kDeviceStateListening);
                         }
+                    } else {
+                        NoReplyIsComing();  // "basta": the server says so, then it hangs up
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
@@ -839,12 +841,7 @@ void Application::InitializeProtocol() {
             } else if (strcmp(event->valuestring, "thinking") == 0) {
                 Schedule([this]() { ReplyIsComing(); });
             } else if (strcmp(event->valuestring, "nothing") == 0) {
-                Schedule([this]() {
-                    if (GetDeviceState() == kDeviceStateListening && thinking_) {
-                        SetThinking(false);
-                        StartFollowUpWindow();  // it is still listening
-                    }
-                });
+                Schedule([this]() { NoReplyIsComing(); });
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
@@ -1460,6 +1457,13 @@ void Application::ReplyIsComing() {
     follow_up_ms_ = 0;
     esp_timer_stop(follow_up_timer_);
     SetThinking(true);
+}
+
+void Application::NoReplyIsComing() {
+    if (GetDeviceState() == kDeviceStateListening && thinking_) {
+        SetThinking(false);
+        StartFollowUpWindow();  // it is still listening
+    }
 }
 
 void Application::ConfigureWakeWordForListening() {

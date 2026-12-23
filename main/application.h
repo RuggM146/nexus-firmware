@@ -195,6 +195,7 @@ private:
     int follow_up_ms_ = 0;  // after a reply: listening window for an answer, 0 = none
     void StartFollowUpWindow();
     void ReplyIsComing();
+    void NoReplyIsComing();
     std::mutex music_mutex_;  // for the three below
     Playlist music_{esp_random};
     bool music_paused_ = false;  // by the user, or by what interrupted it: until kResume, kNext or kPrevious
