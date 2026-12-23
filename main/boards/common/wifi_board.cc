@@ -18,6 +18,7 @@
 #include <wifi_manager.h>
 #include <wifi_station.h>
 #include <ssid_manager.h>
+#include <esp_wifi.h>
 #ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
 #include "blufi.h"
 #endif
@@ -26,6 +27,8 @@ static const char *TAG = "WifiBoard";
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
+// The hotspot closes after this long without a visitor, if there are networks to go back to
+static constexpr int CONFIG_MODE_MINUTES = 10;
 
 WifiBoard::WifiBoard() {
     // Create connection timeout timer
@@ -58,6 +61,7 @@ void WifiBoard::StartNetwork() {
     config.ssid_prefix = "Nexus";
     config.language = Lang::CODE;
     config.advanced_groups = MakeXiaozhiPortalSettings();
+    config.station_scan_max_interval_seconds = 30;  // or a router that is back waits 5 minutes
 
     // Set a DHCP hostname so the router shows a friendly name instead of "espressif".
     // Uses the same "<prefix>-<last 2 MAC bytes>" scheme as the config AP SSID.
@@ -101,7 +105,16 @@ void WifiBoard::TryWifiConnect() {
     auto& ssid_manager = SsidManager::GetInstance();
     bool have_ssid = !ssid_manager.GetSsidList().empty();
 
-    if (have_ssid) {
+    bool setup_asked = false;
+    {
+        Settings settings("nexus", true);
+        setup_asked = settings.GetInt("wifi_setup") != 0;
+        if (setup_asked) {
+            settings.EraseKey("wifi_setup");  // first, or every restart would come back here
+        }
+    }
+
+    if (have_ssid && !setup_asked) {
         // Start connection attempt with timeout
         ESP_LOGI(TAG, "Starting WiFi connection attempt");
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
@@ -160,15 +173,61 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 }
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
-    auto* board = static_cast<WifiBoard*>(arg);
-    ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
+    // The station goes on trying for ever: the set-up starts only when the user asks for it
+    ESP_LOGW(TAG, "No Wi-Fi after %d s: still trying", CONNECT_TIMEOUT_SEC);
+    auto& app = Application::GetInstance();
+    app.PlaySoundAside(Lang::Sounds::OGG_WIFI_RETRY);
+    app.Schedule([&app]() {
+        // Called without a network, Nexus says that there is none instead of staying mute
+        app.GetAudioService().EnableWakeWordDetection(true);
+    });
+}
 
-    WifiManager::GetInstance().StopStation();
-    board->StartWifiConfigMode();
+void WifiBoard::RestartIntoWifiSetup() {
+    // From its own task: the callers are timers, and the main loop can be busy connecting.
+    // A restart works the same from every state, with nothing to take apart.
+    xTaskCreate([](void*) {
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring) {
+            Settings("nexus", true).SetInt("wifi_setup", 1);
+        }  // else: back to the saved networks
+        esp_restart();
+    }, "wifi_setup", 4096, nullptr, 5, nullptr);
+}
+
+void WifiBoard::LeaveUnusedConfigMode() {
+    if (SsidManager::GetInstance().GetSsidList().empty()) {
+        return;
+    }
+    static int quiet_minutes = 0;
+    static esp_timer_handle_t timer = nullptr;
+    quiet_minutes = 0;
+    if (timer != nullptr) {
+        return;  // still running
+    }
+    esp_timer_create_args_t args = {
+        .callback = [](void*) {
+            wifi_sta_list_t visitors = {};
+            if (!WifiManager::GetInstance().IsConfigMode() ||
+                (esp_wifi_ap_get_sta_list(&visitors) == ESP_OK && visitors.num > 0) ||
+                Application::alarm_ringing) {
+                quiet_minutes = 0;
+            } else if (++quiet_minutes >= CONFIG_MODE_MINUTES) {
+                ESP_LOGW(TAG, "Nobody used the Wi-Fi set-up: back to the saved networks");
+                esp_restart();
+            }
+        },
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "config_mode_end",
+        .skip_unhandled_events = true
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&args, &timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 60 * 1000000ULL));
 }
 
 void WifiBoard::StartWifiConfigMode() {
     in_config_mode_ = true;
+    LeaveUnusedConfigMode();
     // Transition to wifi configuring state
     Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
 #ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING

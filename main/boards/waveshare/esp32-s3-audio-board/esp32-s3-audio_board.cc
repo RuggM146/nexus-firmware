@@ -33,6 +33,7 @@
 class CustomBoard : public WifiBoard {
 private:
     Button boot_button_;
+    bool wifi_setup_asked_ = false;  // BOOT held long enough, not yet released
     i2c_master_bus_handle_t i2c_bus_;
     esp_io_expander_handle_t io_expander = NULL;
     static constexpr int kLedCount = 7;  // WS2812B ring on this board
@@ -80,12 +81,22 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
+            Application::GetInstance().ToggleMicrophone();
+        });
+        // Held for 5 s, from any state: the Wi-Fi set-up, or out of it. It starts when the key is
+        // let go: still held after the restart, it would count again.
+        boot_button_.OnLongPress([this]() {
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
                 return;
             }
-            app.ToggleMicrophone();
+            wifi_setup_asked_ = true;
+            static_cast<CircularStrip*>(GetLed())->Blink({4, 4, 32}, 100);
+        });
+        boot_button_.OnPressUp([this]() {
+            if (wifi_setup_asked_) {
+                wifi_setup_asked_ = false;
+                RestartIntoWifiSetup();
+            }
         });
     }
 
@@ -129,7 +140,7 @@ private:
                     }
                     if (pressed & IO_EXPANDER_PIN_NUM_10) {
                         if (Application::alarm_ringing) {
-                            Application::alarm_ringing = false;  // K2 silences an alarm
+                            Application::GetInstance().StopAlarm();
                         } else {
                             Application::GetInstance().ToggleChatState();
                         }
@@ -403,7 +414,7 @@ private:
 
 public:
     CustomBoard() :
-        boot_button_(BOOT_BUTTON_GPIO) {
+        boot_button_(BOOT_BUTTON_GPIO, false, 5000) {
         // Asleep on a flat battery: stay so until the charger is back
         if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER &&
             ReadSupplyPin(GPIO_PULLUP_PULLDOWN) < kHalfBack) {

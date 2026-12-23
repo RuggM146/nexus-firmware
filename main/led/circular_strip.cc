@@ -16,7 +16,8 @@ CircularStrip::CircularStrip(gpio_num_t gpio, uint16_t max_leds) : max_leds_(max
     led_strip_config_t strip_config = {};
     strip_config.strip_gpio_num = gpio;
     strip_config.max_leds = max_leds_;
-    strip_config.color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB;
+    // Nexus: the ring of the Waveshare audio board takes red first, or red and green are swapped
+    strip_config.color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_RGB;
     strip_config.led_model = LED_MODEL_WS2812;
 
     led_strip_rmt_config_t rmt_config = {};
@@ -93,6 +94,25 @@ void CircularStrip::Blink(StripColor color, int interval_ms) {
             led_strip_clear(led_strip_);
         }
         blink_on_ = !blink_on_;
+    });
+}
+
+// Three red flashes, then the lights of the present state again
+void CircularStrip::BlinkError() {
+    std::fill(colors_.begin(), colors_.end(), StripColor{});  // or the state's fade would follow
+    blink_counter_ = 6;
+    StartStripTask(200, [this]() {
+        if (blink_counter_ == 0) {
+            esp_timer_stop(strip_timer_);
+            // Not from here: this runs with mutex_ held, and OnStateChanged takes it
+            Application::GetInstance().Schedule([this]() { OnStateChanged(); });
+            return;
+        }
+        blink_counter_--;
+        for (int i = 0; i < max_leds_; i++) {
+            led_strip_set_pixel(led_strip_, i, blink_counter_ % 2 ? 64 : 0, 0, 0);
+        }
+        led_strip_refresh(led_strip_);
     });
 }
 

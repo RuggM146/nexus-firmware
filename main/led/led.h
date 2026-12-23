@@ -6,6 +6,8 @@ public:
     virtual ~Led() = default;
     // Set the led state based on the device state
     virtual void OnStateChanged() = 0;
+    // Something the user asked for could not be done
+    virtual void BlinkError() {}
 };
 
 

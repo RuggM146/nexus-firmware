@@ -124,10 +124,15 @@ public:
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
+    // The same without waiting: PlaySound blocks its caller until the last second of the sound.
+    // Only for Lang::Sounds: the view must outlive the call.
+    void PlaySoundAside(const std::string_view& sound);
     // Plays these songs, one after the other, as soon as the answer has been spoken
     void PlayMusic(std::deque<std::string> songs);
     // Ends the music, the answer or the conversation: sounds are not mixed
     void MakeRoomForAlarm();
+    // K2, the wake word or the panel: silence at once
+    void StopAlarm();
     // While it rings: no update or restart, and a lower bar for the wake word. Cleared to silence it.
     static inline std::atomic<bool> alarm_ringing = false;
     AudioService& GetAudioService() { return audio_service_; }
@@ -171,7 +176,13 @@ private:
     bool has_server_time_ = false;
     bool startup_completed_ = false;
     bool pending_startup_wake_word_hint_ = false;
-    bool aborted_ = false;
+    std::atomic<bool> aborted_ = false;
+    std::atomic<bool> server_failed_ = false;  // told to the user as soon as the board is idle
+    std::atomic<bool> retry_version_check_ = false;
+    std::atomic<int> silent_seconds_ = 0;  // since the server last sent something
+    void ReportServerFailure();
+    void ChannelNotOpened();
+    void CheckServerIsAlive();
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)

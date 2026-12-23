@@ -19,7 +19,7 @@ static esp_tls_client_session_t* last_session_ = nullptr;
 
 // lwIP asks the second DNS server only after the first has been silent for seconds, every time an
 // address expires (5 minutes): a silent one goes last
-static void ResolveWithoutSilentDns(const std::string& host) {
+static bool ResolveWithoutSilentDns(const std::string& host) {
     int64_t start = esp_timer_get_time();
     addrinfo* found = nullptr;
     int error = getaddrinfo(host.c_str(), nullptr, nullptr, &found);
@@ -32,12 +32,13 @@ static void ResolveWithoutSilentDns(const std::string& host) {
         esp_netif_get_dns_info(netif, ESP_NETIF_DNS_MAIN, &first) != ESP_OK ||
         esp_netif_get_dns_info(netif, ESP_NETIF_DNS_BACKUP, &second) != ESP_OK ||
         second.ip.u_addr.ip4.addr == 0) {
-        return;
+        return error == 0;
     }
     ESP_LOGW(TAG, "DNS " IPSTR " is silent, using " IPSTR " first", IP2STR(&first.ip.u_addr.ip4),
              IP2STR(&second.ip.u_addr.ip4));
     esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &second);
     esp_netif_set_dns_info(netif, ESP_NETIF_DNS_BACKUP, &first);
+    return error == 0;
 }
 
 extern "C" int __real_esp_tls_conn_new_sync(const char* hostname, int hostlen, int port,
@@ -48,7 +49,10 @@ extern "C" int __real_esp_tls_conn_new_sync(const char* hostname, int hostlen, i
 extern "C" int __wrap_esp_tls_conn_new_sync(const char* hostname, int hostlen, int port,
                                             const esp_tls_cfg_t* cfg, esp_tls_t* tls) {
     std::string host(hostname, hostlen);
-    ResolveWithoutSilentDns(host);
+    if (!ResolveWithoutSilentDns(host)) {
+        ESP_LOGW(TAG, "No address for %s", host.c_str());
+        return -1;  // the connection would ask again and wait as long
+    }
 
     esp_tls_client_session_t* session = nullptr;
     {
@@ -59,6 +63,9 @@ extern "C" int __wrap_esp_tls_conn_new_sync(const char* hostname, int hostlen, i
     }
     esp_tls_cfg_t with_session = *cfg;
     with_session.client_session = session;
+    if (with_session.timeout_ms == 0) {
+        with_session.timeout_ms = 6000;  // or it waits for ever when the server goes silent halfway
+    }
     int64_t start = esp_timer_get_time();
     int result = __real_esp_tls_conn_new_sync(hostname, hostlen, port, &with_session, tls);
     ESP_LOGI(TAG, "%s session: %d ms", session != nullptr ? "Resumed" : "New",

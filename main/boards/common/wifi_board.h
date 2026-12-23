@@ -36,6 +36,10 @@ protected:
      */
     static void OnWifiConnectTimeout(void* arg);
 
+    // Restarts the board into the Wi-Fi set-up, or out of it. Can be called from any task.
+    void RestartIntoWifiSetup();
+    void LeaveUnusedConfigMode();
+
 public:
     WifiBoard();
     virtual ~WifiBoard();

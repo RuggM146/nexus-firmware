@@ -235,12 +235,14 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
-            if (GetDeviceState() == kDeviceStateNotifying) {
+            auto state = GetDeviceState();
+            if (state == kDeviceStateNotifying) {
                 StopNotification();
+            } else if (state != kDeviceStateIdle) {
+                server_failed_ = true;
             }
             SetDeviceState(kDeviceStateIdle);
-            Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel",
-                  Lang::Sounds::OGG_EXCLAMATION);
+            Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel");
         }
 
         if (bits & MAIN_EVENT_NETWORK_CONNECTED) {
@@ -334,6 +336,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            CheckServerIsAlive();
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -385,6 +388,8 @@ void Application::HandleNetworkDisconnectedEvent() {
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
         protocol_->CloseAudioChannel();
+        server_failed_ = true;
+        SetDeviceState(kDeviceStateIdle);
     }
 
     // Update the status bar immediately to show the network state
@@ -513,8 +518,7 @@ void Application::CheckAssetsVersion() {
 }
 
 void Application::CheckNewVersion() {
-    const int MAX_RETRY = 10;
-    int retry_count = 0;
+    bool first_failure = true;
     int retry_delay = 10;  // Initial retry delay in seconds
 
     auto& board = Board::GetInstance();
@@ -524,12 +528,6 @@ void Application::CheckNewVersion() {
 
         auto check = ota_->CheckVersion();
         if (!check) {
-            retry_count++;
-            if (retry_count >= MAX_RETRY) {
-                ESP_LOGE(TAG, "Too many retries, exit version check");
-                return;
-            }
-
             const auto& err = check.error();
             char error_message[160];
             int error_message_length =
@@ -547,21 +545,27 @@ void Application::CheckNewVersion() {
                 alert_message_length >= static_cast<int>(sizeof(buffer))) {
                 snprintf(buffer, sizeof(buffer), "%s", err.Message());
             }
-            Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
-
-            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay,
-                     retry_count, MAX_RETRY);
-            for (int i = 0; i < retry_delay; i++) {
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                if (GetDeviceState() == kDeviceStateIdle) {
-                    break;
-                }
+            Alert(Lang::Strings::ERROR, buffer, "cloud_off",
+                  first_failure ? Lang::Sounds::OGG_EXCLAMATION : std::string_view());
+            first_failure = false;
+            // Not stuck here: the alarms ring, and who calls Nexus is told that there is no server
+            if (GetDeviceState() == kDeviceStateActivating) {
+                SetDeviceState(kDeviceStateIdle);
             }
-            retry_delay *= 2;  // Double the retry delay
+
+            // For ever: without this check the board cannot talk to its server
+            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds", retry_delay);
+            retry_version_check_ = false;
+            for (int i = 0; i < retry_delay && !retry_version_check_; i++) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+            retry_delay = std::min(retry_delay * 2, 60);
             continue;
         }
-        retry_count = 0;
         retry_delay = 10;  // Reset retry delay
+        while (alarm_ringing) {  // an update or a restart would cut it
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
 
         if (ota_->HasNewVersion()) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
@@ -628,7 +632,8 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+        if (GetDeviceState() == kDeviceStateSpeaking && !aborted_) {
+            silent_seconds_ = 0;
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -652,7 +657,14 @@ void Application::InitializeProtocol() {
             }
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
-            if (GetDeviceState() != kDeviceStateNotifying) {  // the music goes on without the server
+            // When the board itself hangs up it is idle by now. In the follow-up window the server
+            // may, and before it nobody waits for an answer.
+            auto state = GetDeviceState();
+            if ((state == kDeviceStateSpeaking && !aborted_) ||
+                (state == kDeviceStateListening && follow_up_ms_ == 0 && !pending_listening_start_)) {
+                server_failed_ = true;
+            }
+            if (state != kDeviceStateNotifying) {  // the music goes on without the server
                 SetDeviceState(kDeviceStateIdle);
             }
         });
@@ -664,6 +676,9 @@ void Application::InitializeProtocol() {
         if (!cJSON_IsString(type)) {
             ESP_LOGW(TAG, "Incoming JSON message has no type");
             return;
+        }
+        if (!aborted_) {
+            silent_seconds_ = 0;
         }
         if (strcmp(type->valuestring, "notify") == 0) {
             auto audio_url = cJSON_GetObjectItem(root, "audio_url");
@@ -914,6 +929,8 @@ void Application::HandleToggleChatEvent() {
 
     if (!protocol_) {
         ESP_LOGE(TAG, "Protocol not initialized");
+        ReportServerFailure();
+        retry_version_check_ = true;
         return;
     }
 
@@ -930,10 +947,14 @@ void Application::HandleToggleChatEvent() {
             return;
         }
         SetListeningMode(mode);
-    } else if (state == kDeviceStateSpeaking) {
+    } else if (state == kDeviceStateSpeaking && !aborted_) {
         AbortSpeaking(kAbortReasonNone);
-    } else if (state == kDeviceStateListening) {
+        audio_service_.ResetDecoder();
+        silent_seconds_ = 0;  // the server has 3 s to say that it stopped, see CheckServerIsAlive
+    } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         protocol_->CloseAudioChannel();
+        audio_service_.ResetDecoder();
+        SetDeviceState(kDeviceStateIdle);  // a dead channel does not tell that it closed
     }
 }
 
@@ -949,9 +970,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 
     if (!protocol_->IsAudioChannelOpened()) {
         if (!protocol_->OpenAudioChannel()) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error)
-            SetDeviceState(kDeviceStateIdle);
+            ChannelNotOpened();
             return;
         }
         // Pressed again while waiting: it meant "are you there?", not "stop"
@@ -1016,6 +1035,10 @@ void Application::HandleStopListeningEvent() {
 
 void Application::HandleWakeWordDetectedEvent() {
     if (!protocol_) {
+        ReportServerFailure();
+        retry_version_check_ = true;
+        // The detection stopped itself
+        audio_service_.EnableWakeWordDetection(true);
         return;
     }
 
@@ -1088,10 +1111,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
     if (!protocol_->IsAudioChannelOpened()) {
         if (!protocol_->OpenAudioChannel()) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error), and
-            // wake word detection is re-enabled by the idle state handler.
-            SetDeviceState(kDeviceStateIdle);
+            ChannelNotOpened();
             return;
         }
         // K2 pressed while waiting: it meant "are you there?", not "stop"
@@ -1119,6 +1139,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    silent_seconds_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
@@ -1146,6 +1167,9 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
+            if (server_failed_.exchange(false)) {
+                ReportServerFailure();
+            }
             PlayNextSong();
             break;
         case kDeviceStateConnecting:
@@ -1634,6 +1658,57 @@ void Application::SetAecMode(AecMode mode) {
 
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
 
+void Application::PlaySoundAside(const std::string_view& sound) {
+    xTaskCreate(
+        [](void* arg) {
+            auto sound = static_cast<const std::string_view*>(arg);
+            GetInstance().PlaySound(*sound);
+            vTaskDelete(nullptr);
+        },
+        "sound", 4096, const_cast<std::string_view*>(&sound), 3, nullptr);
+}
+
+void Application::StopAlarm() {
+    alarm_ringing = false;
+    audio_service_.ResetDecoder();
+}
+
+// Three red flashes and a voice: without them a lost call looks like a board that did not hear
+void Application::ReportServerFailure() {
+    ESP_LOGW(TAG, "No server: telling the user");
+    Board::GetInstance().GetLed()->BlinkError();
+    PlaySoundAside(Lang::Sounds::OGG_OFFLINE);
+}
+
+void Application::ChannelNotOpened() {
+    // K2 pressed while waiting would start the whole wait again
+    xEventGroupClearBits(event_group_, MAIN_EVENT_TOGGLE_CHAT);
+    protocol_->CloseAudioChannel();
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    server_failed_ = true;
+    SetDeviceState(kDeviceStateIdle);  // not every failure path reports a network error
+}
+
+// Every second: a server that died without closing the channel left the board waiting for ever
+void Application::CheckServerIsAlive() {
+    auto state = GetDeviceState();
+    bool answer_due = state == kDeviceStateSpeaking ||
+                      (state == kDeviceStateListening && follow_up_ms_ == 0 &&
+                       listening_mode_ != kListeningModeManualStop && !pending_listening_start_);
+    if (!answer_due || !audio_service_.IsPlaybackIdle()) {
+        silent_seconds_ = 0;
+        return;
+    }
+    bool stopped = state == kDeviceStateSpeaking && aborted_;
+    if (++silent_seconds_ < (stopped ? 3 : 30)) {
+        return;
+    }
+    ESP_LOGW(TAG, "The server went silent: back to idle");
+    server_failed_ = !stopped;
+    protocol_->CloseAudioChannel();
+    SetDeviceState(kDeviceStateIdle);
+}
+
 void Application::ResetProtocol() {
     Schedule([this]() {
         if (GetDeviceState() == kDeviceStateNotifying) {
@@ -1651,6 +1726,9 @@ void Application::ResetProtocol() {
 void Application::CheckServerWhileIdle() {
     if (GetDeviceState() != kDeviceStateIdle && GetDeviceState() != kDeviceStateNotifying) {
         return;  // a conversation already sends traffic; before activation there is no network
+    }
+    if (!protocol_) {
+        return;  // the first check is still trying by itself
     }
     Ota ota;  // ota_ only lives during activation
     auto check = ota.CheckVersion();

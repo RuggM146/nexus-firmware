@@ -808,9 +808,14 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     const auto* buf = reinterpret_cast<const uint8_t*>(ogg.data());
     size_t size = ogg.size();
 
+    // Whoever empties the queue meanwhile (a key, a new conversation) ends the whole sound
+    const uint32_t generation = playback_generation_;
     auto demuxer = std::make_unique<OggDemuxer>();
     demuxer->OnPacket(
-        [this](const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
+        [this, generation](const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
+            if (generation != playback_generation_) {
+                return;
+            }
             auto packet = std::make_unique<AudioStreamPacket>();
             packet->sample_rate = sample_rate;
             packet->frame_duration = frame_duration_ms;
