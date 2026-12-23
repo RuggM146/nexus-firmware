@@ -204,6 +204,7 @@ private:
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     // Nexus follow-up: after a reply, listen this long for an answer, then go idle
     esp_timer_handle_t follow_up_timer_ = nullptr;
+    int64_t listening_since_us_ = 0;
     int follow_up_ms_ = 0;  // after a reply: listening window for an answer, 0 = none
     void StartFollowUpWindow();
     void ReplyIsComing();

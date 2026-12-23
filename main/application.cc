@@ -352,7 +352,9 @@ void Application::Run() {
                 bool voice = audio_service_.IsVoiceDetected();
                 ESP_LOGI(TAG, "Voice %s", voice ? "on" : "off");
                 esp_timer_stop(follow_up_timer_);  // returns an error when not running: harmless
-                esp_timer_start_once(follow_up_timer_, (voice ? 15000 : 5000) * 1000);
+                // Where people talk or a TV is on, voice comes and goes for ever: 30 s in all
+                int64_t left_us = listening_since_us_ + 30000000 - esp_timer_get_time();
+                esp_timer_start_once(follow_up_timer_, std::clamp<int64_t>(left_us, 1000, voice ? 15000000 : 5000000));
             }
             if (GetDeviceState() == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
@@ -1156,6 +1158,7 @@ void Application::HandleWakeWordDetectedEvent() {
         if (state == kDeviceStateListening && !pending_listening_start_) {  // just after the answer
             protocol_->SendStartListening(GetDefaultListeningMode());
             follow_up_ms_ = 0;
+            listening_since_us_ = esp_timer_get_time();
             StartFollowUpWindow();
             Board::GetInstance().GetLed()->OnActivated();
             audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
@@ -1234,6 +1237,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    listening_since_us_ = esp_timer_get_time();
     clock_ticks_ = 0;
     silent_seconds_ = 0;
     // Any state change invalidates a pending deferred listening start;
