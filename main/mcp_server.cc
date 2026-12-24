@@ -405,6 +405,7 @@ void McpServer::GetToolsList(const McpRequestContext& context, const std::string
 
 void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> tool,
                            const cJSON* tool_arguments, ResponseSender response_sender) {
+    ESP_LOGI(TAG, "Tool: %s", tool->name().c_str());
     PropertyList arguments = tool->properties();
     for (auto& argument : arguments) {
         bool found = false;

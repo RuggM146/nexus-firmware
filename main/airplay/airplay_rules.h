@@ -61,6 +61,13 @@ inline int Volume(std::string_view db_text) {
     return db > 0 ? 100 : db > -30 ? (int)(100.5f + db / 0.3f) : 0;  // also what is not a number is 0
 }
 
+// Where a volume goes when the slider of the phone, which is elsewhere, moves `from` - `to`: the same way,
+// and to the ends together with it
+inline int Follow(int volume, int from, int to) {
+    return to > from ? 100 - ((100 - volume) * (100 - to) + (100 - from) / 2) / (100 - from)
+           : to < from ? (volume * to + from / 2) / from : volume;
+}
+
 inline std::string Decibels(int volume) {
     if (volume <= 0) {
         return "-144.0";

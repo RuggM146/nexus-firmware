@@ -15,8 +15,10 @@
 #include <psa/crypto.h>
 
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include "airplay_key.h"
 #include "airplay_rules.h"
@@ -40,8 +42,10 @@ constexpr int kStartLevel = 100;   // packets to have before the sound starts: 0
 constexpr int kMaxLevel = 400;     // more than these are old: the board was busy with something else
 constexpr int kMinVolume = 10;     // the phone goes no lower: the voice of Nexus would be gone too
 constexpr uint32_t kGoneMs = 2000;  // without packets: the phone is in pause
-constexpr uint32_t kEchoMs = 500;   // a phone that was told a volume says it back within this time
-constexpr int kTells = 3, kPlays = 3, kPauses = 5;  // tries, for a command that may get lost
+constexpr uint32_t kEchoMs = 500;   // a phone that was asked to move its slider says where it is within this time
+constexpr int kPhoneSteps = 16;     // from one end of its slider to the other
+constexpr size_t kSilence = 80;     // bytes: a block of real silence is shorter, any sound is longer
+constexpr int kSteps = 2, kPlays = 3, kPauses = 5;  // tries, for a command that may get lost
 
 // Shared by the task that receives and the one that plays
 std::mutex buffer_mutex;
@@ -173,19 +177,23 @@ private:
     uint16_t phone_control_port_ = 0, phone_timing_port_ = 0;
     std::string input_;
     size_t to_skip_ = 0;  // the rest of a body that is not needed
-    // The phone and the board have one volume. At the start it is the one of the board
+    // The phone and the board have one volume, which at the start is the one of the board. The slider of the
+    // phone may be elsewhere: how much it moves counts, not where it is, so that nothing ever jumps
     static constexpr int kNothing = -2;
-    int volume_ = -1;              // the last one that both agreed on, -1 = none yet
+    int volume_ = -1;              // the last one of the board, -1 = none yet
     int phone_volume_ = kNothing;  // what the phone has just said, -1 = silence
-    bool maybe_echo_ = false;      // ... and it may only repeat what it was told
-    int tells_left_ = 0;           // > 0: the phone does not know volume_ yet
-    int told_ = -100;              // the last one that the phone has confirmed
+    int phone_at_ = -1;            // where its slider was before, -1 = not known
+    bool to_tell_ = false;         // the board has moved: the slider of the phone should follow
+    int steps_unheard_ = 0;        // asked for, and it has not moved
     bool pause_answered_ = false;  // by the phone, the last time
     uint32_t setup_ms_ = 0, last_set_ms_ = 0, last_told_ms_ = 0, last_pause_ms_ = 0;
     std::string active_remote_, remote_id_;
     psa_key_id_t key_ = 0;  // 0 = the phone sends the music in clear
     std::string iv_;
     bool format_ok_ = false;
+    bool skipping_ = false;   // the phone sends silence, and it is not listened to
+    uint32_t last_sound_ms_ = 0;
+    int last_size_ = 0;       // of a packet
     bool new_music_ = false;  // the next packet is the start of something, not the middle of what was stopped here
     uint32_t last_lost_ms_ = 0, last_time_request_ms_ = 0, last_search_ms_ = 0, last_announcement_ms_ = 0;
     airplay::Speaker speaker_;
@@ -393,9 +401,14 @@ private:
             close_after = true;
         } else if (method == "SET_PARAMETER") {
             if (auto volume = Line(body, "volume:"); !volume.empty()) {
-                phone_volume_ = airplay::Volume(volume.substr(0, 16));
-                maybe_echo_ = NowMs() - last_told_ms_ < kEchoMs;
-                ESP_LOGI(TAG, "Volume of the phone: %d", phone_volume_);
+                const int now_at = airplay::Volume(volume.substr(0, 16));
+                if (NowMs() - last_told_ms_ < kEchoMs) {
+                    phone_at_ = std::max(now_at, 0);
+                    steps_unheard_ = 0;
+                } else {
+                    phone_volume_ = now_at;
+                }
+                ESP_LOGI(TAG, "Volume of the phone: %d", now_at);
             }
         } else if (method == "GET_PARAMETER") {
             if (body.starts_with("volume")) {
@@ -492,8 +505,10 @@ private:
             EndStream();
             return false;
         }
-        volume_ = -1;
-        silent = false;
+        volume_ = phone_at_ = -1;
+        phone_volume_ = kNothing;
+        to_tell_ = silent = false;
+        steps_unheard_ = 0;
         last_packet_ms = setup_ms_ = NowMs();
         connected = true;
         MusicStarts();
@@ -541,9 +556,24 @@ private:
             return;
         }
         const uint32_t now = NowMs();
+        last_size_ = size;
+        // A phone in pause may go on sending silence: 2 s of it, or any after a stop, count as nothing at all.
+        // Or the board would think that it plays, and not notice when it really does
+        if (size >= kSilence) {
+            last_sound_ms_ = now;
+        } else if (new_music_ || pauses_left >= 0 || now - last_sound_ms_ > kGoneMs) {
+            if (!std::exchange(skipping_, true)) {
+                ESP_LOGI(TAG, "Only silence, %d bytes", last_size_);
+            }
+            return;
+        }
         bool heard;
         {
             std::lock_guard<std::mutex> lock(buffer_mutex);
+            if (std::exchange(skipping_, false)) {
+                buffer.Flush(number);
+                starts_again = true;
+            }
             if (!buffer.Put(number, data, size)) {
                 return;
             }
@@ -615,6 +645,7 @@ private:
                                     (left == kPauses || now - last_pause_ms_ >= 2500)) {
             last_pause_ms_ = now;
             pauses_left.compare_exchange_strong(left, left - 1);
+            ESP_LOGI(TAG, "The phone still sends packets, of %d bytes", last_size_);
             pause_answered_ = SendCommand("pause");
         }
         if (audio_ >= 0) {
@@ -639,23 +670,25 @@ private:
         if (volume_ < 0 && now - setup_ms_ < 500) {
             return;  // the phone is still saying the one it remembers from the last time
         }
-        if (volume != volume_) {
-            phone_volume_ = kNothing;  // the board has moved last
-            tells_left_ = kTells;
+        if (volume != volume_) {  // the board has moved last
+            if (phone_volume_ != kNothing) {
+                phone_at_ = std::max(phone_volume_, 0);
+                phone_volume_ = kNothing;
+            }
             volume_ = volume;
+            to_tell_ = true;
         }
-        // Not at once: a finger on the slider sends dozens of them, and echoes end with the one of now
-        if (phone_volume_ != kNothing && now - last_set_ms_ >= 100 && (!maybe_echo_ || now - last_told_ms_ >= kEchoMs)) {
-            const int wanted = phone_volume_;
+        if (phone_volume_ != kNothing && now - last_set_ms_ >= 100) {  // a finger on the slider sends dozens of them
+            const int from = phone_at_, to = phone_volume_;
             phone_volume_ = kNothing;
-            if (maybe_echo_ && (std::abs(wanted - volume_) <= 4 || std::abs(wanted - told_) <= 4)) {
+            phone_at_ = std::max(to, 0);
+            to_tell_ = to < 0;  // when the music comes back
+            if (to < 0) {
+                silent = true;
                 return;
             }
-            silent = wanted < 0;
-            tells_left_ = silent ? kTells : 0;  // at zero it no longer has volume_: told when the music comes back
-            if (!silent) {
-                volume_ = std::max(wanted, kMinVolume);
-            }
+            volume_ = std::max(silent || from < 0 ? to : airplay::Follow(volume, from, to), kMinVolume);
+            silent = false;
             if (volume_ != volume) {
                 last_set_ms_ = now;
                 volume_to_set = volume_;
@@ -670,13 +703,16 @@ private:
             }
             return;
         }
-        if (tells_left_ > 0 && !silent && remote_port != 0 && (tells_left_ == kTells || now - last_told_ms_ >= 3000)) {
-            tells_left_--;
-            if (SendCommand(("setproperty?dmcp.device-volume=" + airplay::Decibels(volume)).c_str())) {
-                tells_left_ = 0;
-                told_ = volume;
+        // An iPhone says OK to "device-volume" and does nothing: its slider can only be asked to make a step. The
+        // next one after it has said where it is
+        if (to_tell_ && !silent && remote_port != 0 && (steps_unheard_ == 0 || now - last_told_ms_ >= kEchoMs)) {
+            const int steps = std::lround((volume_ - phone_at_) * kPhoneSteps / 100.0f);
+            to_tell_ = phone_at_ >= 0 && steps != 0 && steps_unheard_ < kSteps;
+            if (to_tell_) {
+                steps_unheard_++;
+                SendCommand(steps > 0 ? "volumeup" : "volumedown");
+                last_told_ms_ = NowMs();
             }
-            last_told_ms_ = NowMs();
         }
     }
 

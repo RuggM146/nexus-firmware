@@ -891,6 +891,17 @@ static void TestAirPlayText() {
     assert(Decibels(100) == "-0.0" && Decibels(0) == "-144.0" && Decibels(-5) == "-144.0" && Decibels(200) == "-0.0");
     for (int v = 1; v <= 100; v++) assert(Volume(Decibels(v)) == v);  // or the two would run after each other
 
+    for (int v = 0; v <= 100; v++) {
+        for (int from = 0; from <= 100; from++) {
+            assert(Follow(v, from, 100) == (from < 100 ? 100 : v) && Follow(v, from, 0) == (from > 0 ? 0 : v));
+            for (int to = 0; to <= 100; to++) {
+                const int now = Follow(v, from, to);
+                assert(to > from ? now >= v : to < from ? now <= v : now == v);  // never the other way
+                assert(std::abs(now - to) <= std::abs(v - from) + 1 && (v != from || now == to));  // closer and closer
+            }
+        }
+    }
+
     uint8_t block[16] = {0x20};
     assert(ValidBlock(block, 16) && !ValidBlock(block, 7));
     block[2] = 0x10;  // it says its length: 0, then 352, then 353 samples, then far too many
