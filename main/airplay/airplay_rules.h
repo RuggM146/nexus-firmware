@@ -52,14 +52,16 @@ inline int Number(std::string_view text, std::string_view name, int max) {
     return value;
 }
 
-// The phone's volume, from -30 to 0 dB or -144 for silence, as a factor of 32768
+// The phone's volume, from -30 to 0 dB or -144 for silence, as a factor of 32768. It adds to the volume of the
+// board: as it is, a phone at half (-15 dB) would be far below the radio. With the square it is at -7.5 dB,
+// and the two ends stay where they are
 inline int32_t Gain(std::string_view db_text, float (*power_of_ten)(float)) {
     float db = strtof(std::string(db_text).c_str(), nullptr);
     if (db <= -100) {
         return 0;
     }
     db = db > 0 ? 0 : db > -30 ? db : -30;  // also what is not a number becomes -30
-    return (int32_t)(32768 * power_of_ten(db / 20));
+    return (int32_t)(32768 * power_of_ten(-db * db / 30 / 20));
 }
 
 // The decoder is given only a stereo block of 16 bits that is no longer than what fits in its output

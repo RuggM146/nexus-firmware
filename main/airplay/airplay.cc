@@ -379,6 +379,7 @@ private:
             if (auto volume = Line(body, "volume:"); !volume.empty()) {
                 volume_ = volume.substr(0, 16);
                 gain = airplay::Gain(volume_, [](float x) { return powf(10, x); });
+                ESP_LOGI(TAG, "Volume of the phone: %s dB", volume_.c_str());
             }
         } else if (method == "GET_PARAMETER") {
             if (body.starts_with("volume")) {
@@ -392,7 +393,7 @@ private:
         const std::string answer = "RTSP/1.0 " + status + "\r\nCSeq: " + std::string(Line(head, "CSeq:").substr(0, 10)) +
                                    "\r\nServer: AirTunes/105.1\r\nAudio-Jack-Status: connected; type=analog\r\n" +
                                    headers + "\r\n" + answer_body;
-        if (method != "OPTIONS") {  // that one comes every few seconds
+        if (method != "OPTIONS" && method != "SET_PARAMETER") {  // those come every few seconds
             ESP_LOGI(TAG, "%.*s: %s, stack %u", (int)std::min<size_t>(method.size(), 16), method.data(), status.c_str(),
                      (unsigned)uxTaskGetStackHighWaterMark(nullptr));
         }

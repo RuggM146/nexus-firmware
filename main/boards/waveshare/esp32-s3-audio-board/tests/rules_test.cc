@@ -889,7 +889,7 @@ static void TestAirPlayText() {
     assert(Number("seq=", "seq=", 9) == -1 && Number("99999999999999999999", "", 1 << 24) == -1 && Number("0", "", 9) == 0);
     auto power = [](float x) { return powf(10, x); };
     assert(Gain("0.0", power) == 32768 && Gain("-144.0", power) == 0 && Gain("9", power) == 32768);
-    assert(Gain("-20", power) == 3276 && Gain("nan", power) == Gain("-30", power) && Gain("-31", power) == Gain("-30", power));
+    assert(Gain("-15", power) == 13818 && Gain("-30", power) == 1036 && Gain("nan", power) == Gain("-30", power) && Gain("-31", power) == Gain("-30", power));
 
     uint8_t block[16] = {0x20};
     assert(ValidBlock(block, 16) && !ValidBlock(block, 7));
