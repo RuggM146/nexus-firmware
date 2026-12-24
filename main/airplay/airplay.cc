@@ -50,7 +50,6 @@ std::atomic<bool> silent = false;         // the slider of the phone is all the 
 std::atomic<int> volume_to_set = -1;      // on its way to the codec
 std::atomic<uint32_t> last_packet_ms = 0;
 std::atomic<bool> connected = false, stream_open = false, starts_again = false;
-std::atomic<bool> new_music = false;      // the next packet is the start of something
 std::atomic<int> pauses_left = -1;        // >= 0: the music was stopped here, and these tries are left to stop the phone too
 constexpr char kNoCommand[] = "";
 std::atomic<const char*> command_to_send = kNoCommand;
@@ -59,10 +58,6 @@ std::atomic<int> announcements = 0;       // still to be made, one a second
 
 uint32_t NowMs() { return esp_timer_get_time() / 1000; }
 
-void MusicStarts() {
-    new_music = true;
-    pauses_left = -1;
-}
 
 // ---- The keys: who wants to be an AirPlay speaker answers with the one of the AirPort Express ----
 
@@ -184,11 +179,14 @@ private:
     int phone_volume_ = kNothing;  // what the phone has just said, -1 = silence
     bool maybe_echo_ = false;      // ... and it may only repeat what it was told
     int tells_left_ = 0;           // > 0: the phone does not know volume_ yet
+    int told_ = -100;              // the last one that the phone has confirmed
+    bool pause_answered_ = false;  // by the phone, the last time
     uint32_t setup_ms_ = 0, last_set_ms_ = 0, last_told_ms_ = 0, last_pause_ms_ = 0;
     std::string active_remote_, remote_id_;
     psa_key_id_t key_ = 0;  // 0 = the phone sends the music in clear
     std::string iv_;
     bool format_ok_ = false;
+    bool new_music_ = false;  // the next packet is the start of something, not the middle of what was stopped here
     uint32_t last_lost_ms_ = 0, last_time_request_ms_ = 0, last_search_ms_ = 0, last_announcement_ms_ = 0;
     airplay::Speaker speaker_;
     std::vector<uint8_t> packet_ = std::vector<uint8_t>(1600), clear_ = std::vector<uint8_t>(1600);
@@ -499,7 +497,13 @@ private:
         last_packet_ms = setup_ms_ = NowMs();
         connected = true;
         MusicStarts();
+        pause_answered_ = false;
         return true;
+    }
+
+    void MusicStarts() {
+        new_music_ = true;
+        pauses_left = -1;
     }
 
     void StartAt(int first_packet) {
@@ -543,15 +547,18 @@ private:
             if (!buffer.Put(number, data, size)) {
                 return;
             }
-            // After a stop, a short hole is only the Wi-Fi: the phone has not obeyed yet
-            if (now - last_packet_ms > (pauses_left < 0 ? 1000 : 5000)) {
+            // After a stop that the phone has not heard, a short hole is only the Wi-Fi
+            if (now - last_packet_ms > (pauses_left < 0 || pause_answered_ ? 1000 : 5000)) {
                 MusicStarts();
             }
             last_packet_ms = now;
             heard = stream_open;
         }
-        if (new_music.exchange(false) && !heard) {
-            Application::GetInstance().PlayMusic(std::string(kAirPlayPath) + "\n", {});
+        if (new_music_) {
+            new_music_ = false;
+            if (!heard && pauses_left < 0) {  // or it was stopped while the next song was on its way
+                Application::GetInstance().PlayMusic(std::string(kAirPlayPath) + "\n", {});
+            }
         }
     }
 
@@ -605,7 +612,7 @@ private:
                                     (left == kPauses || now - last_pause_ms_ >= 2500)) {
             last_pause_ms_ = now;
             pauses_left.compare_exchange_strong(left, left - 1);
-            SendCommand("pause");
+            pause_answered_ = SendCommand("pause");
         }
         if (audio_ >= 0) {
             ShareVolume(now);
@@ -629,26 +636,28 @@ private:
         }
         if (volume != volume_) {
             phone_volume_ = kNothing;  // the board has moved last
-            // Lowering it here is no reason to bring back the music that the phone has silenced
-            silent = silent && volume < volume_;
-            tells_left_ = silent ? 0 : kTells;
+            tells_left_ = kTells;
             volume_ = volume;
         }
         // Not at once: a finger on the slider sends dozens of them, and echoes end with the one of now
         if (phone_volume_ != kNothing && now - last_set_ms_ >= 100 && (!maybe_echo_ || now - last_told_ms_ >= kEchoMs)) {
             const int wanted = phone_volume_;
             phone_volume_ = kNothing;
-            if (maybe_echo_ && std::abs(wanted - volume_) <= 4) {
+            if (maybe_echo_ && (std::abs(wanted - volume_) <= 4 || std::abs(wanted - told_) <= 4)) {
                 return;
             }
-            tells_left_ = 0;
             silent = wanted < 0;
+            tells_left_ = silent ? kTells : 0;  // at zero it no longer has volume_: told when the music comes back
             if (!silent) {
+                volume_ = std::max(wanted, kMinVolume);
+            }
+            if (volume_ != volume) {
                 last_set_ms_ = now;
-                volume_to_set = volume_ = std::max(wanted, kMinVolume);
+                volume_to_set = volume_;
                 // It writes to the flash memory: this task cannot, its stack is in PSRAM
-                Application::GetInstance().Schedule([codec]() {
-                    if (codec->saves_output_volume() && codec->output_volume() != volume_to_set) {
+                Application::GetInstance().Schedule([codec, volume]() {
+                    // Not over a key pressed while the main task was busy, nor over an alarm
+                    if (codec->saves_output_volume() && codec->output_volume() == volume) {
                         codec->SetOutputVolume(volume_to_set);
                     }
                     volume_to_set = -1;
@@ -656,9 +665,12 @@ private:
             }
             return;
         }
-        if (tells_left_ > 0 && remote_port != 0 && (tells_left_ == kTells || now - last_told_ms_ >= 3000)) {
-            const bool told = SendCommand(("setproperty?dmcp.device-volume=" + airplay::Decibels(volume)).c_str());
-            tells_left_ = told ? 0 : tells_left_ - 1;
+        if (tells_left_ > 0 && !silent && remote_port != 0 && (tells_left_ == kTells || now - last_told_ms_ >= 3000)) {
+            tells_left_--;
+            if (SendCommand(("setproperty?dmcp.device-volume=" + airplay::Decibels(volume)).c_str())) {
+                tells_left_ = 0;
+                told_ = volume;
+            }
             last_told_ms_ = NowMs();
         }
     }
@@ -746,11 +758,9 @@ bool AirPlay::Send(const char* command) {
     return true;
 }
 
-void AirPlay::Stop() {
-    if (connected && !new_music) {
-        pauses_left = kPauses;
-    }
-}
+void AirPlay::Stop() { pauses_left = kPauses; }
+
+void AirPlay::Unmute() { silent = false; }
 
 AirPlayStream::AirPlayStream(int rate) : rate_(rate), packet_(2 * Buffer::kBytes), samples_(2 * airplay::kFrames) {
     stream_open = true;

@@ -16,6 +16,7 @@
 #include <http.h>
 #include <wifi_manager.h>
 
+#include "airplay/airplay.h"
 #include "alarms.h"
 #include "application.h"
 #include "audio_codec.h"
@@ -168,7 +169,11 @@ static Result Execute(const std::string& command, const cJSON* args) {
         if (!cJSON_IsNumber(volume)) {
             return {false, "Volume non valido."};
         }
-        Board::GetInstance().GetAudioCodec()->SetOutputVolume(std::clamp(volume->valueint, 0, 100));
+        auto codec = Board::GetInstance().GetAudioCodec();
+        if (volume->valueint >= codec->output_volume()) {
+            AirPlay::Unmute();
+        }
+        codec->SetOutputVolume(std::clamp(volume->valueint, 0, 100));
         return {true, ""};
     } else if (command.starts_with("music.")) {
         return MusicCommand(command.substr(strlen("music.")), args);

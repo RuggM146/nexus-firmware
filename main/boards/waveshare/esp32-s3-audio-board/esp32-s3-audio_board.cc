@@ -6,6 +6,7 @@
 #include "button.h"
 #include "config.h"
 #include "sd_card.h"
+#include "airplay/airplay.h"
 #include "alarms.h"
 #include "board_doc.h"
 #include "board_sync.h"
@@ -106,6 +107,9 @@ private:
         auto codec = GetAudioCodec();
         int volume = std::clamp(codec->output_volume() + delta, 0, 100);
         codec->SetOutputVolume(volume);
+        if (delta > 0) {
+            AirPlay::Unmute();
+        }
         if (auto display = GetDisplay()) {
             display->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
         }

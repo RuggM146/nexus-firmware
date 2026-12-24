@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 
+#include "airplay/airplay.h"
 #include "application.h"
 #include "board.h"
 #include "display.h"
@@ -265,6 +266,9 @@ void McpServer::AddCommonTools() {
                                                 properties["change"].value<int>());
                 if (volume < 0) {
                     return std::unexpected("Give either volume (0 to 100) or change (-100 to 100, not 0)");
+                }
+                if (volume >= codec->output_volume()) {
+                    AirPlay::Unmute();
                 }
                 codec->SetOutputVolume(volume);
                 // "RECORD": the server says the sentence without asking the model again

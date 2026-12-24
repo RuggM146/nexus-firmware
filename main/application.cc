@@ -1563,6 +1563,9 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 }
 
 void Application::PlayMusic(std::string songs, const Playlist::Mode& mode) {
+    if (!songs.starts_with(kAirPlayPath)) {
+        AirPlay::Stop();
+    }
     {
         std::lock_guard<std::mutex> lock(music_mutex_);
         music_.Set(std::move(songs), mode);

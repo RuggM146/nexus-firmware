@@ -216,7 +216,6 @@ bool NotifyPlayer::PlayAirPlay(uint32_t playback_id) {
     while (stream.Read(pcm)) {
         const bool sound = !pcm.empty();
         if (IsCancelled(playback_id) || (sound && !PushPcm(std::move(pcm), playback_id))) {
-            AirPlay::Stop();  // "Nexus", a key or an alarm has stopped it here: the phone stops too
             break;
         }
         heard = heard || sound;

@@ -19,6 +19,8 @@ public:
     static bool Send(const char* command);
     // The board wants no more music: a phone that is sending it goes in pause. It may be called at any time
     static void Stop();
+    // Someone raises the volume here: the music comes back, also if the slider of the phone is at zero
+    static void Unmute();
 };
 
 // The music arriving from the phone, for as long as the player wants it
