@@ -15,8 +15,10 @@ class AirPlay {
 public:
     // At every connection to the network
     static void Start();
-    // "pause", "play", "nextitem", "previtem" on the phone. false = no phone is listening
+    // "play", "nextitem", "previtem" on the phone. false = no phone is listening
     static bool Send(const char* command);
+    // The board wants no more music: a phone that is sending it goes in pause. It may be called at any time
+    static void Stop();
 };
 
 // The music arriving from the phone, for as long as the player wants it

@@ -713,7 +713,9 @@ void Application::InitializeProtocol() {
             if (protocol_ && protocol_->IsAudioChannelOpened()) {
                 return;
             }
-            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            if (GetDeviceState() != kDeviceStateNotifying) {  // the music needs the Wi-Fi awake, and lowers it at its end
+                Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             // When the board itself hangs up it is idle by now. In the follow-up window the server
@@ -1579,6 +1581,9 @@ void Application::SetMusicMode(const Playlist::Mode& mode) {
 }
 
 bool Application::StepMusic(MusicStep step) {
+    if (step == MusicStep::kPause) {
+        AirPlay::Stop();
+    }
     {
         std::lock_guard<std::mutex> lock(music_mutex_);
         if (step != MusicStep::kPause && music_.Current() == kAirPlayPath) {  // the phone has the songs
@@ -1610,6 +1615,7 @@ bool Application::StepMusic(MusicStep step) {
 
 void Application::StopMusic() {
     stop_audio_at_ = 0;
+    AirPlay::Stop();  // also when its music has not started here yet
     {
         std::lock_guard<std::mutex> lock(music_mutex_);
         music_.Clear();
@@ -1642,6 +1648,7 @@ bool Application::MusicIsWaiting() {
 
 // Something else needs the speaker: the song keeps its place in the list, until the user resumes it
 void Application::HoldMusic() {
+    AirPlay::Stop();
     std::lock_guard<std::mutex> lock(music_mutex_);
     music_paused_ = true;
 }
@@ -1805,11 +1812,13 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     // Nexus updates itself unasked, maybe next to someone: announce it at half volume
     auto codec = board.GetAudioCodec();
     int volume = codec->output_volume();
+    codec->SaveOutputVolume(false);
     codec->SetOutputVolume(volume / 2);
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download",
           Lang::Sounds::OGG_UPGRADE);
     SetDeviceState(kDeviceStateUpgrading);  // from here no alarm starts
     vTaskDelay(pdMS_TO_TICKS(3000));
+    codec->SaveOutputVolume(true);
     codec->SetOutputVolume(volume);
 
     std::string message = std::string(Lang::Strings::NEW_VERSION) + version_info;
