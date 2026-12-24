@@ -12,6 +12,7 @@
 #include <esp_audio_simple_dec.h>
 #include <esp_mp3_dec.h>
 
+#include "airplay/airplay.h"
 #include "board.h"
 #include "http.h"
 #include "ogg_demuxer.h"
@@ -208,6 +209,22 @@ bool NotifyPlayer::PlaySleepSound(const std::string& path, uint32_t playback_id)
     return heard;
 }
 
+bool NotifyPlayer::PlayAirPlay(uint32_t playback_id) {
+    AirPlayStream stream(Board::GetInstance().GetAudioCodec()->output_sample_rate());
+    std::vector<int16_t> pcm;
+    bool heard = false;
+    while (stream.Read(pcm)) {
+        const bool sound = !pcm.empty();
+        if (IsCancelled(playback_id) || (sound && !PushPcm(std::move(pcm), playback_id))) {
+            AirPlay::Send("pause");  // "Nexus", a key or an alarm has stopped it here: the phone stops too
+            break;
+        }
+        heard = heard || sound;
+        pcm = {};
+    }
+    return heard;
+}
+
 bool NotifyPlayer::PlayMp3(const std::string& path, uint32_t playback_id) {
     FILE* file = fopen(path.c_str(), "rb");
     if (file == nullptr) {
@@ -339,8 +356,9 @@ void NotifyPlayer::WorkerTask() {
         playback_id = playback_id_;
     }
 
-    const bool is_file = audio_url[0] == '/';  // a song on the memory card, or a sleep sound
+    const bool is_file = audio_url[0] == '/';  // a song on the memory card or of a phone, or a sleep sound
     bool success = is_file && (audio_url.starts_with(kSleepSoundPath) ? PlaySleepSound(audio_url, playback_id)
+                               : audio_url == kAirPlayPath            ? PlayAirPlay(playback_id)
                                                                       : PlayMp3(audio_url, playback_id));
     auto http = is_file ? nullptr : Board::GetInstance().GetNetwork()->CreateHttp(0);
     if (http) {

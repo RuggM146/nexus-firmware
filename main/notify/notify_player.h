@@ -64,6 +64,7 @@ private:
     void WorkerTask();
     bool PlayMp3(const std::string& path, uint32_t playback_id);
     bool PlaySleepSound(const std::string& path, uint32_t playback_id);
+    bool PlayAirPlay(uint32_t playback_id);
     bool PushPcm(std::vector<int16_t>&& pcm, uint32_t playback_id);
     bool IsCancelled(uint32_t playback_id) const;
     FinishedCallback CompleteLocked(uint32_t& playback_id);

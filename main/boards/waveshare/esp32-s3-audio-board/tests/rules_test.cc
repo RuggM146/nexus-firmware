@@ -5,6 +5,7 @@
 #include "../alarm_rules.h"
 #include "../board_doc.h"
 #include "../two_copies.h"
+#include "../../../../airplay/airplay_rules.h"
 #include "../../../../cjson_utils.h"
 #include "../../../../nexus_rules.h"
 #include "../../../../notify/playlist.h"
@@ -12,6 +13,7 @@
 #include "../../../../update_rules.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <set>
 #include <vector>
@@ -878,7 +880,155 @@ static void TestSleepSounds() {
     }
 }
 
+static void TestAirPlayText() {
+    using namespace airplay;
+    const std::string head = "SETUP rtsp://x RTSP/1.0\r\ncseq:  4 \r\nTransport: RTP/AVP/UDP;control_port=6001;timing_port=70000\r\n";
+    assert(Line(head, "CSeq:") == "4" && Line(head, "Missing:").empty() && Line("", "a").empty() && Line("a=", "a=fmtp:").empty());
+    auto transport = Line(head, "Transport:");
+    assert(Number(transport, "control_port=", 65535) == 6001 && Number(transport, "timing_port=", 65535) == -1);
+    assert(Number("seq=", "seq=", 9) == -1 && Number("99999999999999999999", "", 1 << 24) == -1 && Number("0", "", 9) == 0);
+    auto power = [](float x) { return powf(10, x); };
+    assert(Gain("0.0", power) == 32768 && Gain("-144.0", power) == 0 && Gain("9", power) == 32768);
+    assert(Gain("-20", power) == 3276 && Gain("nan", power) == Gain("-30", power) && Gain("-31", power) == Gain("-30", power));
+
+    uint8_t block[16] = {0x20};
+    assert(ValidBlock(block, 16) && !ValidBlock(block, 7));
+    block[2] = 0x10;  // it says its length: 0, then 352, then 353 samples, then far too many
+    assert(!ValidBlock(block, 16));
+    block[5] = 352 >> 7, block[6] = (352 & 0x7F) << 1;
+    assert(ValidBlock(block, 16));
+    block[6] = (353 & 0x7F) << 1;
+    assert(!ValidBlock(block, 16));
+    block[2] = 0x11, block[6] = 0;
+    assert(!ValidBlock(block, 16));
+    block[0] = 0, block[2] = 0;  // not stereo
+    assert(!ValidBlock(block, 16));
+}
+
+static void TestAirPlayBuffer() {
+    using airplay::Buffer;
+    std::vector<Buffer::Slot> slots(Buffer::kSlots);
+    Buffer buffer;
+    uint8_t data[Buffer::kBytes];
+    auto put = [&](uint16_t number) {
+        data[0] = number, data[1] = number >> 8;
+        return buffer.Put(number, data, 2);
+    };
+    auto take = [&]() { return buffer.Take(data) == 0 ? -1 : data[0] | data[1] << 8; };
+    assert(!put(1) && buffer.level() == 0);  // no memory yet
+    buffer.Use(slots.data());
+    assert(!buffer.Put(1, data, 0) && !buffer.Put(1, data, Buffer::kBytes + 1));
+
+    // Over the end of the numbers, with three lost, one of which comes back
+    uint16_t first, count;
+    for (int n : {65534, 65535, 3}) assert(put(n));
+    assert(buffer.level() == 6 && !put(3) && !buffer.Lost(0, first, count) == false && first == 0 && count == 3);
+    assert(!buffer.Lost(100, first, count) && put(1) && buffer.Lost(300, first, count) && first == 0 && count == 1);
+    assert(buffer.Lost(300, first, count) && first == 2 && count == 1 && !buffer.Lost(300, first, count));
+    for (int n : {65534, 65535, -1, 1, -1, 3}) assert(take() == n);
+    assert(buffer.level() == 0 && !put(2) && put(4) && take() == 4);
+
+    // Another song: what was on its way is thrown away, also when the new one starts before it
+    buffer.Flush(100);
+    assert(!put(99) && !put(5) && buffer.level() == 0 && put(100) && put(102) && buffer.level() == 3);
+    buffer.Flush(100);
+    assert(put(40000) && take() == 40000);  // nothing to do with the number that was given
+    buffer.Flush(-1);
+    assert(put(7) && take() == 7);
+    // A jump forwards or back with no word: from there on
+    assert(put(7 + 5000) && buffer.level() == 1 && put(10) && buffer.level() == 1 && take() == 10);
+    // Nobody plays it: only the newest stay
+    for (int n = 11; n < 3000; n++) assert(put(n));
+    assert(buffer.level() == Buffer::kSlots);
+    buffer.SkipTo(100);
+    assert(buffer.level() == 100 && take() == 2900);
+    buffer.SkipTo(200);
+    assert(buffer.level() == 99);
+
+    // Anything at all may come: never outside the memory
+    uint32_t random = 1;
+    for (int i = 0; i < 300000; i++) {
+        random = random * 1103515245 + 12345;
+        const int what = random >> 16 & 15;
+        if (what == 0) buffer.Flush((int)(random >> 8 & 0x1FFFF) - 1 & 0xFFFF);
+        else if (what < 3) { if (buffer.level() > 0) take(); }
+        else if (what == 3) buffer.Lost(i, first, count);
+        else put(what < 8 ? random >> 12 : (random >> 20) + i);
+        assert(buffer.level() >= 0 && buffer.level() <= Buffer::kSlots);
+    }
+}
+
+static void TestAirPlayNames() {
+    using namespace airplay;
+    const Speaker speaker = {"A1B2C3D4E5F6@Nexus._raop._tcp.local.", "nexus-D4E5F6.local.", 5000};
+    auto question = [](std::string_view name, int type, int kind) {
+        std::string packet("\0\0\0\0\0\1\0\0\0\0\0\0", 12);
+        AddName(packet, name);
+        Add16(packet, type);
+        Add16(packet, kind);
+        return packet;
+    };
+    bool directly;
+    assert(AsksFor(speaker, question("_RAOP._tcp.local.", kTypePtr, 1), directly) && !directly);
+    assert(AsksFor(speaker, question(speaker.instance, kTypeSrv, 0x8001), directly) && directly);
+    assert(AsksFor(speaker, question("NEXUS-d4e5f6.local.", kTypeA, 1), directly));
+    assert(!AsksFor(speaker, question("_airplay._tcp.local.", kTypePtr, 1), directly) && !AsksFor(speaker, "", directly));
+
+    // The answer, read back: five records, and the right address and port
+    const uint32_t address = 0x0403A8C0;
+    const std::string answer = Announcement(speaker, address);
+    std::string names;
+    ReadRecords(answer, [&](bool question, const std::string& name, int type, int, size_t at, size_t size) {
+        assert(!question);
+        names += std::to_string(type) + " ";
+        if (type == kTypeSrv) assert(name == Lower(speaker.instance) && Number16(answer, at + 4) == 5000);
+        if (type == kTypeA) assert(name == Lower(speaker.host) && size == 4 && memcmp(&answer[at], &address, 4) == 0);
+    });
+    assert(names == "12 33 16 1 47 " && answer.size() < 600 && !AsksFor(speaker, answer, directly));
+    // Who already knows it does not get it again, unless they ask for something else too
+    std::string known = question(kService, kTypePtr, 1);
+    known[7] = 1;
+    known += std::string("\xC0\x0C\0\x0C\0\1\0\0\x11\x94\0\x15", 12) + std::string("\x12") + "a1b2c3d4e5f6@nexus" + "\xC0\x0C";
+    assert(!AsksFor(speaker, known, directly));
+    known[known.size() - 3] = 'z';
+    assert(AsksFor(speaker, known, directly));
+
+    // The remote control of the phone, with the zeros at the start or without; not the one of another phone
+    auto remote = [](std::string_view id) {
+        std::string packet("\0\0\x84\0\0\0\0\1\0\0\0\0", 12);
+        AddName(packet, "iTunes_Ctrl_" + std::string(id) + "._dacp._tcp.local.");
+        return packet + std::string("\0\x21\x80\1\0\0\0\x78\0\7\0\0\0\0\xC0\x01\0", 17);
+    };
+    assert(RemotePort(remote("00AB12"), "ab12") == 0xC001 && RemotePort(remote("AB12"), "00AB12") == 0xC001);
+    assert(RemotePort(remote("AB13"), "ab12") == 0 && RemotePort(answer, "ab12") == 0);
+    assert(RemoteQuestion("").empty() && RemoteQuestion("a.b").empty() && RemoteQuestion(std::string(33, 'a')).empty());
+    names.clear();
+    ReadRecords(RemoteQuestion("AB12"), [&](bool, const std::string& name, int, int, size_t, size_t) { names += name; });
+    assert(names == "_dacp._tcp.local.itunes_ctrl_ab12._dacp._tcp.local.");
+
+    // A name that goes round and round, one with no end, one that is too long
+    size_t at = 0;
+    std::string name;
+    assert(!ReadName("\xC0", at = 0, name) && !ReadName(std::string("\xC0\0", 2), at = 0, name) && !ReadName("\3ab", at = 0, name));
+    assert(!ReadName(std::string("\1a\xC0\0", 4), at = 0, name) && !ReadName(std::string(600, '\1'), at = 0, name));
+    // Anything at all: packets that were good, damaged here and there, and cut
+    uint32_t random = 7;
+    auto next = [&]() { return (random = random * 1103515245 + 12345) >> 12; };
+    const std::string good[] = {answer, known, remote("AB12"), question(speaker.host, kTypeA, 1), RemoteQuestion("AB12")};
+    for (int i = 0; i < 100000; i++) {
+        std::string packet = good[next() % 5];
+        for (int n = next() % 6; n >= 0; n--) packet[next() % packet.size()] = next();
+        packet.resize(next() % 4 == 0 ? next() % packet.size() : packet.size());
+        packet.shrink_to_fit();
+        AsksFor(speaker, packet, directly);
+        RemotePort(packet, "ab12");
+    }
+}
+
 int main() {
+    TestAirPlayNames();
+    TestAirPlayText();
+    TestAirPlayBuffer();
     TestTwoCopies();
     TestAlarms();
     TestNight();

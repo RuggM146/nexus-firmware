@@ -117,8 +117,10 @@ private:
         }
         static_cast<CircularStrip*>(GetLed())->SetMultiColors(colors);
         // The beep plays at the new volume, so the user hears the level. Not behind a queue of voice: with
-        // its 9 packets it must stay under MAX_DECODE_PACKETS_IN_QUEUE, or the keys would wait for room
-        if (Application::GetInstance().GetAudioService().QueuedVoiceMs() < 600) {
+        // its 9 packets it must stay under MAX_DECODE_PACKETS_IN_QUEUE, or the keys would wait for room.
+        // Nor over music, which tells the level by itself: the beep would cut it, and a phone does not wait
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateNotifying &&
+            Application::GetInstance().GetAudioService().QueuedVoiceMs() < 600) {
             Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
         }
     }

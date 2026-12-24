@@ -23,6 +23,7 @@
 #include "mcp_server.h"
 #include "ota.h"
 #include "settings.h"
+#include "airplay/airplay.h"
 #include "sleep_sounds.h"
 
 #define TAG "SdCard"
@@ -240,6 +241,9 @@ std::string SongName(const std::string& path) {
     if (path.starts_with(kSleepSoundPath)) {
         return SleepSoundName(path);
     }
+    if (path == kAirPlayPath) {
+        return "Musica dal telefono";
+    }
     std::string title(TitleOf(path)), folder(FolderOf(path));
     return folder == "Musica" || title.find(" - ") != std::string::npos ? title : folder + " - " + title;
 }
@@ -359,7 +363,8 @@ Result MusicCommand(const std::string& command, const cJSON* args) {
             return {false, "Non c'è musica della microSD in corso o in pausa."};
         }
         if (!done) {
-            return {false, "Non ci sono altre canzoni dopo questa."};
+            return {false, song == SongName(kAirPlayPath) ? "Il telefono non risponde: fai partire la musica da lì."
+                                                          : "Non ci sono altre canzoni dopo questa."};
         }
         return {true, (step == Step::kPause ? "In pausa: " : "Ora: ") + song + "."};
     }

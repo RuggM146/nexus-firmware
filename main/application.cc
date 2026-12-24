@@ -7,6 +7,7 @@
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
+#include "airplay/airplay.h"
 #include "notify/sleep_sound.h"
 #include "settings.h"
 #include "system_info.h"
@@ -399,6 +400,7 @@ void Application::Run() {
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+    AirPlay::Start();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -444,7 +446,11 @@ void Application::HandleActivationDoneEvent() {
     ESP_LOGI(TAG, "Activation done");
 
     SystemInfo::PrintHeapStats();
-    SetDeviceState(kDeviceStateIdle);
+    // The server has answered late, and a phone is already playing: its music goes on
+    const bool music_on = GetDeviceState() == kDeviceStateNotifying;
+    if (!music_on) {
+        SetDeviceState(kDeviceStateIdle);
+    }
 
     has_server_time_ = ota_->HasServerTime();
 
@@ -465,10 +471,11 @@ void Application::HandleActivationDoneEvent() {
 
     // Release OTA object after activation is complete
     ota_.reset();
-    auto& board = Board::GetInstance();
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (!music_on) {
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    }
 
-    if (!has_error) {
+    if (!has_error && !music_on) {
         Schedule([this]() {
             // Play the success sound to indicate the device is ready
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
@@ -1129,6 +1136,10 @@ void Application::HandleWakeWordDetectedEvent() {
         called = true;
     }
     if (!protocol_) {
+        if (GetDeviceState() == kDeviceStateNotifying) {  // or the message would be mixed with the music of the phone
+            HoldMusic();
+            StopNotification();
+        }
         ReportServerFailure();
         retry_version_check_ = true;
         // The detection stopped itself
@@ -1570,6 +1581,14 @@ void Application::SetMusicMode(const Playlist::Mode& mode) {
 bool Application::StepMusic(MusicStep step) {
     {
         std::lock_guard<std::mutex> lock(music_mutex_);
+        if (step != MusicStep::kPause && music_.Current() == kAirPlayPath) {  // the phone has the songs
+            const bool sent = AirPlay::Send(step == MusicStep::kNext       ? "nextitem"
+                                            : step == MusicStep::kPrevious ? "previtem"
+                                                                           : "play");
+            if (!sent || step != MusicStep::kResume) {  // to resume, the board has to listen again too
+                return sent;
+            }
+        }
         if (music_.empty() || (step == MusicStep::kNext && !music_.Next())) {
             return false;
         }

@@ -345,7 +345,8 @@ void WifiBoard::SetPowerSaveLevel(PowerSaveLevel level) {
     WifiPowerSaveLevel wifi_level;
     switch (level) {
         case PowerSaveLevel::LOW_POWER:
-            wifi_level = WifiPowerSaveLevel::LOW_POWER;
+            // Not LOW_POWER: it wakes once a second, and an iPhone would not find the AirPlay speaker
+            wifi_level = WifiPowerSaveLevel::BALANCED;
             break;
         case PowerSaveLevel::BALANCED:
             wifi_level = WifiPowerSaveLevel::BALANCED;

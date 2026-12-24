@@ -20,3 +20,9 @@ CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 CONFIG_OTA_URL="https://nexus-assistente-16fn.onrender.com/xiaozhi/ota/"
 # The router gives the addresses: asking the network whether the new one is free took 1 s at every connection
 CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
+# AirPlay: seven more sockets, and room for the packets that arrive together. A socket must not be able to
+# hold all the buffers of the Wi-Fi, or nothing else would come in
+CONFIG_LWIP_MAX_SOCKETS=17
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=12
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_RX_BA_WIN=6
