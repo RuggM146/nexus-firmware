@@ -267,7 +267,7 @@ void McpServer::AddCommonTools() {
                 if (volume < 0) {
                     return std::unexpected("Give either volume (0 to 100) or change (-100 to 100, not 0)");
                 }
-                if (volume >= codec->output_volume()) {
+                if (properties["volume"].value<int>() > 0 || volume >= codec->output_volume()) {
                     AirPlay::Unmute();
                 }
                 codec->SetOutputVolume(volume);

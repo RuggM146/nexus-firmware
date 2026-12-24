@@ -1589,11 +1589,12 @@ bool Application::StepMusic(MusicStep step) {
     }
     {
         std::lock_guard<std::mutex> lock(music_mutex_);
-        if (step != MusicStep::kPause && music_.Current() == kAirPlayPath) {  // the phone has the songs
+        // The phone has the songs; the list is empty if they were stopped there, or for good here
+        if (step != MusicStep::kPause && (music_.empty() || music_.Current() == kAirPlayPath)) {
             const bool sent = AirPlay::Send(step == MusicStep::kNext       ? "nextitem"
                                             : step == MusicStep::kPrevious ? "previtem"
                                                                            : "play");
-            if (!sent || step != MusicStep::kResume) {  // to resume, the board has to listen again too
+            if (!sent || step != MusicStep::kResume || music_.empty()) {  // to resume, the board has to listen again too
                 return sent;
             }
         }

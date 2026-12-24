@@ -169,11 +169,10 @@ static Result Execute(const std::string& command, const cJSON* args) {
         if (!cJSON_IsNumber(volume)) {
             return {false, "Volume non valido."};
         }
-        auto codec = Board::GetInstance().GetAudioCodec();
-        if (volume->valueint >= codec->output_volume()) {
+        if (volume->valueint > 0) {
             AirPlay::Unmute();
         }
-        codec->SetOutputVolume(std::clamp(volume->valueint, 0, 100));
+        Board::GetInstance().GetAudioCodec()->SetOutputVolume(std::clamp(volume->valueint, 0, 100));
         return {true, ""};
     } else if (command.starts_with("music.")) {
         return MusicCommand(command.substr(strlen("music.")), args);

@@ -41,7 +41,7 @@ constexpr int kMaxLevel = 400;     // more than these are old: the board was bus
 constexpr int kMinVolume = 10;     // the phone goes no lower: the voice of Nexus would be gone too
 constexpr uint32_t kGoneMs = 2000;  // without packets: the phone is in pause
 constexpr uint32_t kEchoMs = 500;   // a phone that was told a volume says it back within this time
-constexpr int kTells = 3, kPauses = 5;  // tries, for a command that may get lost
+constexpr int kTells = 3, kPlays = 3, kPauses = 5;  // tries, for a command that may get lost
 
 // Shared by the task that receives and the one that plays
 std::mutex buffer_mutex;
@@ -556,8 +556,11 @@ private:
         }
         if (new_music_) {
             new_music_ = false;
-            if (!heard && pauses_left < 0) {  // or it was stopped while the next song was on its way
-                Application::GetInstance().PlayMusic(std::string(kAirPlayPath) + "\n", {});
+            if (pauses_left < 0) {  // or it was stopped while the next song was on its way
+                pause_answered_ = false;
+                if (!heard) {
+                    Application::GetInstance().PlayMusic(std::string(kAirPlayPath) + "\n", {});
+                }
             }
         }
     }
@@ -618,9 +621,11 @@ private:
             ShareVolume(now);
         }
         if (const std::string_view command = command_to_send.exchange(kNoCommand); !command.empty()) {
-            SendCommand(command.data());
-            if (command == "nextitem" || command == "previtem") {
-                SendCommand("play");  // whoever asked for it by voice had stopped the music with "Nexus"
+            if (command != "play") {
+                SendCommand(command.data());
+            }
+            // Also after another song: whoever asked for it by voice had stopped the music with "Nexus"
+            for (int i = 0; i < kPlays && pauses_left < 0 && !SendCommand("play"); i++) {
             }
         }
     }

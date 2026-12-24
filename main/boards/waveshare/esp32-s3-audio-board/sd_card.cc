@@ -359,8 +359,11 @@ Result MusicCommand(const std::string& command, const cJSON* args) {
         }
         bool done = app.StepMusic(step);
         std::string song = SongName(app.GetMusicState().song);
+        if (song.empty() && !done) {
+            return {false, "Non c'è musica in corso o in pausa."};
+        }
         if (song.empty()) {
-            return {false, "Non c'è musica della microSD in corso o in pausa."};
+            song = SongName(kAirPlayPath);  // the phone has been asked, and is about to start
         }
         if (!done) {
             return {false, song == SongName(kAirPlayPath) ? "Il telefono non risponde: fai partire la musica da lì."
@@ -444,19 +447,20 @@ void AddSdMusicTools() {
             }
             auto& app = Application::GetInstance();
             app.SetMusicMode(mode);
-            // Asking has interrupted the song
-            return std::string("Fatto.") + (app.StepMusic(Application::MusicStep::kResume) ? kPlaysAfterwards : "");
+            // Asking has interrupted the song, if there was one
+            const bool plays = !app.GetMusicState().song.empty() && app.StepMusic(Application::MusicStep::kResume);
+            return std::string("Fatto.") + (plays ? kPlaysAfterwards : "");
         });
     static constexpr struct {
         const char *tool, *description;
     } kTools[] = {
-        {"self.music.next", "The next song of the memory card."},
-        {"self.music.previous", "The song before this one, from the memory card."},
-        {"self.music.pause", "Pause the songs of the memory card: self.music.resume goes on from the same point."},
+        {"self.music.next", "The next song, of the memory card or of the user's phone."},
+        {"self.music.previous", "The song before this one, of the memory card or of the user's phone."},
+        {"self.music.pause", "Pause the songs of the memory card or of the phone: self.music.resume goes on from the same point."},
         {"self.music.resume",
-         "The songs of the memory card go on. They pause by themselves when the user talks to you: call "
+         "The songs of the memory card or of the user's phone go on. They pause by themselves when the user talks to you: call "
          "this when they must go on, e.g. after changing the volume of the music."},
-        {"self.music.stop", "Stop the songs of the memory card, also those still to play, and the radio."},
+        {"self.music.stop", "Stop the songs of the memory card or of the phone, also those still to play, and the radio."},
     };
     for (const auto& [tool, description] : kTools) {
         std::string command = tool + strlen("self.music.");
