@@ -44,7 +44,7 @@ std::mutex buffer_mutex;
 Buffer buffer;
 std::atomic<int32_t> gain = 32768;
 std::atomic<uint32_t> last_packet_ms = 0;
-std::atomic<bool> connected = false, stream_open = false;
+std::atomic<bool> connected = false, stream_open = false, starts_again = false;
 constexpr char kNoCommand[] = "";
 std::atomic<const char*> command_to_send = kNoCommand;
 std::atomic<uint16_t> remote_port = 0;    // where the phone takes commands, 0 = not known
@@ -482,6 +482,7 @@ private:
     void StartAt(int first_packet) {
         std::lock_guard<std::mutex> lock(buffer_mutex);
         buffer.Flush(first_packet);
+        starts_again = true;
         last_packet_ms = NowMs();
         new_music_ = true;
     }
@@ -705,15 +706,19 @@ bool AirPlayStream::Read(std::vector<int16_t>& pcm) {
         return false;
     }
     int level;
+    bool whole;
     {
         std::lock_guard<std::mutex> lock(buffer_mutex);
+        waiting_ = starts_again.exchange(false) || waiting_;
         if (buffer.level() > kMaxLevel) {
             buffer.SkipTo(kStartLevel);
         }
         level = buffer.level();
+        whole = !waiting_ || buffer.Whole(kStartLevel);
     }
     if (waiting_) {
-        if (level < kStartLevel) {
+        // The phone sends the start all together, and some gets lost: a second at most to have it again
+        if (level < kStartLevel || (!whole && waits_++ < 50)) {
             vTaskDelay(pdMS_TO_TICKS(20));
             // Together: a packet that comes just now either finds the stream open or starts a new one
             std::lock_guard<std::mutex> lock(buffer_mutex);
@@ -721,6 +726,7 @@ bool AirPlayStream::Read(std::vector<int16_t>& pcm) {
             return stream_open;
         }
         waiting_ = false;
+        waits_ = 0;
     }
     // The clock of the phone and the one of the board are never the same: one sample in 4400 more or
     // less, which nobody hears, keeps the buffer where it is

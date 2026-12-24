@@ -139,7 +139,18 @@ public:
     }
     void SkipTo(int level_wanted) { read_ += std::max(level() - level_wanted, 0); }
 
-    // Lost packets to ask for, `count` from `first` on: each again only after a while
+    // Are the next `wanted` packets all here?
+    bool Whole(int wanted) const {
+        for (int i = 0; i < wanted; i++) {
+            if (i >= level() || slots_[(uint16_t)(read_ + i) % kSlots].size == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Lost packets to ask for, `count` from `first` on: each again only after a while, and few at a time,
+    // or they would get lost again
     bool Lost(uint32_t now_ms, uint16_t& first, uint16_t& count) {
         count = 0;
         for (int i = 0, end = level(); i < end; i++) {
@@ -150,6 +161,9 @@ public:
                     first = number;
                 }
                 slot.asked_ms = std::max<uint32_t>(now_ms, 1);
+                if (count == kAskAtOnce) {
+                    break;
+                }
             } else if (count > 0) {
                 break;
             }
@@ -159,6 +173,7 @@ public:
 
 private:
     static constexpr uint32_t kAskAgainMs = 200;
+    static constexpr int kAskAtOnce = 10;
 
     Slot* slots_ = nullptr;
     uint16_t read_ = 0, next_ = 0;  // the next to be played, and the one after the newest

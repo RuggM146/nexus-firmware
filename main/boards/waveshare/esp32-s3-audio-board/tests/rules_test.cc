@@ -925,8 +925,14 @@ static void TestAirPlayBuffer() {
     assert(buffer.level() == 6 && !put(3) && !buffer.Lost(0, first, count) == false && first == 0 && count == 3);
     assert(!buffer.Lost(100, first, count) && put(1) && buffer.Lost(300, first, count) && first == 0 && count == 1);
     assert(buffer.Lost(300, first, count) && first == 2 && count == 1 && !buffer.Lost(300, first, count));
+    assert(buffer.Whole(2) && !buffer.Whole(3));
     for (int n : {65534, 65535, -1, 1, -1, 3}) assert(take() == n);
+    assert(buffer.Whole(0) && !buffer.Whole(1));
     assert(buffer.level() == 0 && !put(2) && put(4) && take() == 4);
+
+    // Many lost together: ten at a time
+    assert(put(30) && buffer.Lost(1000, first, count) && first == 5 && count == 10);
+    assert(buffer.Lost(1000, first, count) && first == 15 && count == 10 && buffer.Lost(1000, first, count) && count == 5);
 
     // Another song: what was on its way is thrown away, also when the new one starts before it
     buffer.Flush(100);

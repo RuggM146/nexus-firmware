@@ -35,7 +35,7 @@ private:
     std::vector<uint8_t> packet_;
     std::vector<int16_t> samples_;
     bool waiting_ = true;
-    int lost_ = 0;
+    int waits_ = 0, lost_ = 0;
 };
 
 #endif  // AIRPLAY_H_
