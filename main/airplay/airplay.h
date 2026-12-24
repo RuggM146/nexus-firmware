@@ -15,8 +15,10 @@ class AirPlay {
 public:
     // At every connection to the network
     static void Start();
-    // "play", "nextitem", "previtem" on the phone. false = no phone is listening
+    // "play", "nextitem", "previtem" on the phone. false = no phone is listening. An iPhone leaves 2 s after
+    // a pause: then it takes up to 2 s to call it, and it needs about as many to come back
     static bool Send(const char* command);
+    static bool Connected();
     // The board wants no more music: a phone that is sending it goes in pause. It may be called at any time
     static void Stop();
     // Someone raises the volume here: the music comes back, also if the slider of the phone is at zero

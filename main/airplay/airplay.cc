@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -43,6 +44,9 @@ constexpr int kMaxLevel = 400;     // more than these are old: the board was bus
 constexpr int kMinVolume = 10;     // the phone goes no lower: the voice of Nexus would be gone too
 constexpr uint32_t kGoneMs = 2000;  // without packets: the phone is in pause
 constexpr uint32_t kEchoMs = 500;   // a phone that was asked to move its slider says where it is within this time
+constexpr uint32_t kComesBackMs = 8000;  // a phone that had left, after "play"
+constexpr uint32_t kForgetMs = 30 * 60 * 1000;  // by then who has left may be playing for someone else
+constexpr int kStep = 8;            // at most, of its slider: 100 / kPhoneSteps, and the rounding
 constexpr int kPhoneSteps = 16;     // from one end of its slider to the other
 constexpr size_t kSilence = 80;     // bytes: a block of real silence is shorter, any sound is longer
 constexpr int kSteps = 2, kPlays = 3, kPauses = 5;  // tries, for a command that may get lost
@@ -57,6 +61,7 @@ std::atomic<bool> connected = false, stream_open = false, starts_again = false;
 std::atomic<int> pauses_left = -1;        // >= 0: the music was stopped here, and these tries are left to stop the phone too
 constexpr char kNoCommand[] = "";
 std::atomic<const char*> command_to_send = kNoCommand;
+std::atomic<bool> answered = false;       // ... and heard by the phone
 std::atomic<uint16_t> remote_port = 0;    // where the phone takes commands, 0 = not known
 std::atomic<int> announcements = 0;       // still to be made, one a second
 
@@ -135,7 +140,8 @@ public:
                     last = std::max(last, s);
                 }
             }
-            timeval wait = {phone_ >= 0 ? 0 : 1, phone_ >= 0 ? 50 * 1000 : 0};
+            const bool in_use = phone_ >= 0 || remote_port != 0;  // or a command would wait
+            timeval wait = {in_use ? 0 : 1, in_use ? 50 * 1000 : 0};
             const int ready = select(last + 1, &sockets, nullptr, nullptr, &wait);
             if (ready < 0) {
                 ESP_LOGW(TAG, "select: errno %d", errno);
@@ -163,9 +169,7 @@ public:
                 announcements--;
                 Announce({.sin_addr = {inet_addr(kEverybody)}});
             }
-            if (phone_ >= 0) {
-                Tick();
-            }
+            Tick();
         }
     }
 
@@ -185,13 +189,16 @@ private:
     int phone_at_ = -1;            // where its slider was before, -1 = not known
     bool to_tell_ = false;         // the board has moved: the slider of the phone should follow
     int steps_unheard_ = 0;        // asked for, and it has not moved
+    int direction_ = 1;            // of the last one. What goes elsewhere, or farther, is a finger
     bool pause_answered_ = false;  // by the phone, the last time
+    uint32_t called_back_ms_ = 0;  // a phone that had left, 0 = no
     uint32_t setup_ms_ = 0, last_set_ms_ = 0, last_told_ms_ = 0, last_pause_ms_ = 0;
     std::string active_remote_, remote_id_;
     psa_key_id_t key_ = 0;  // 0 = the phone sends the music in clear
     std::string iv_;
     bool format_ok_ = false;
     bool skipping_ = false;   // the phone sends silence, and it is not listened to
+    uint16_t skipped_ = 0;    // the number of the last packet of it
     uint32_t last_sound_ms_ = 0;
     int last_size_ = 0;       // of a packet
     bool new_music_ = false;  // the next packet is the start of something, not the middle of what was stopped here
@@ -282,6 +289,11 @@ private:
         }
         Close();
         phone_ = s;
+        if (address.sin_addr.s_addr != phone_address_.sin_addr.s_addr) {
+            remote_port = 0;
+            remote_id_.clear();
+            active_remote_.clear();
+        }
         phone_address_ = address;
         timeval timeout = {1, 0};
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -302,10 +314,7 @@ private:
             ESP_LOGI(TAG, "The phone has gone");
         }
         input_.clear();
-        to_skip_ = 0;
-        remote_port = 0;
-        remote_id_.clear();
-        active_remote_.clear();
+        to_skip_ = 0;  // but it still takes commands: an iPhone in pause leaves after 2 s
     }
 
     void EndStream() {
@@ -402,7 +411,8 @@ private:
         } else if (method == "SET_PARAMETER") {
             if (auto volume = Line(body, "volume:"); !volume.empty()) {
                 const int now_at = airplay::Volume(volume.substr(0, 16));
-                if (NowMs() - last_told_ms_ < kEchoMs) {
+                const int step = (std::max(now_at, 0) - phone_at_) * direction_;
+                if (steps_unheard_ > 0 && NowMs() - last_told_ms_ < kEchoMs && step >= 0 && step <= kStep) {
                     phone_at_ = std::max(now_at, 0);
                     steps_unheard_ = 0;
                 } else {
@@ -509,6 +519,7 @@ private:
         phone_volume_ = kNothing;
         to_tell_ = silent = false;
         steps_unheard_ = 0;
+        skipping_ = false;
         last_packet_ms = setup_ms_ = NowMs();
         connected = true;
         MusicStarts();
@@ -518,7 +529,9 @@ private:
 
     void MusicStarts() {
         new_music_ = true;
-        pauses_left = -1;
+        if (called_back_ms_ == 0) {  // or what was stopped while the phone came back would play
+            pauses_left = -1;
+        }
     }
 
     void StartAt(int first_packet) {
@@ -557,11 +570,15 @@ private:
         }
         const uint32_t now = NowMs();
         last_size_ = size;
+        if (skipping_ && (int16_t)(number - skipped_) < 0) {
+            return;  // sent again, from before the pause
+        }
         // A phone in pause may go on sending silence: 2 s of it, or any after a stop, count as nothing at all.
         // Or the board would think that it plays, and not notice when it really does
         if (size >= kSilence) {
             last_sound_ms_ = now;
         } else if (new_music_ || pauses_left >= 0 || now - last_sound_ms_ > kGoneMs) {
+            skipped_ = number;
             if (!std::exchange(skipping_, true)) {
                 ESP_LOGI(TAG, "Only silence, %d bytes", last_size_);
             }
@@ -586,6 +603,7 @@ private:
         }
         if (new_music_) {
             new_music_ = false;
+            called_back_ms_ = 0;
             if (pauses_left < 0) {  // or it was stopped while the next song was on its way
                 pause_answered_ = false;
                 if (!heard) {
@@ -635,7 +653,7 @@ private:
                 SendTo(timing_, phone_timing_port_, ask, sizeof(ask));
             }
         }
-        if (remote_port == 0 && !remote_id_.empty() && now - last_search_ms_ >= 3000) {
+        if (phone_ >= 0 && remote_port == 0 && !remote_id_.empty() && now - last_search_ms_ >= 3000) {
             last_search_ms_ = now;
             const std::string question = airplay::RemoteQuestion(remote_id_);
             sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(kNamesPort), .sin_addr = {inet_addr(kEverybody)}};
@@ -652,11 +670,21 @@ private:
             ShareVolume(now);
         }
         if (const std::string_view command = command_to_send.exchange(kNoCommand); !command.empty()) {
-            if (command != "play") {
-                SendCommand(command.data());
-            }
+            const bool heard = command == "play" || SendCommand(command.data());
             // Also after another song: whoever asked for it by voice had stopped the music with "Nexus"
-            for (int i = 0; i < kPlays && pauses_left < 0 && !SendCommand("play"); i++) {
+            for (int i = 0; i < (audio_ >= 0 ? kPlays : heard ? 1 : 0) && pauses_left < 0 && !answered; i++) {
+                answered = SendCommand("play");
+            }
+            called_back_ms_ = answered && audio_ < 0 ? NowMs() : 0;
+        }
+        if (phone_ < 0 && remote_port != 0 && now - last_packet_ms > kForgetMs) {
+            remote_port = 0;
+        }
+        if (called_back_ms_ != 0 && NowMs() - called_back_ms_ > kComesBackMs) {
+            called_back_ms_ = 0;
+            if (audio_ < 0) {  // the music is playing somewhere else, where nobody has asked for it
+                ESP_LOGI(TAG, "The phone has not come back");
+                SendCommand("pause");
             }
         }
     }
@@ -671,6 +699,8 @@ private:
             return;  // the phone is still saying the one it remembers from the last time
         }
         if (volume != volume_) {  // the board has moved last
+            silent = silent || (volume_ < 0 && phone_volume_ == -1);  // it was at zero, and has only come back
+            steps_unheard_ = 0;
             if (phone_volume_ != kNothing) {
                 phone_at_ = std::max(phone_volume_, 0);
                 phone_volume_ = kNothing;
@@ -682,12 +712,12 @@ private:
             const int from = phone_at_, to = phone_volume_;
             phone_volume_ = kNothing;
             phone_at_ = std::max(to, 0);
-            to_tell_ = to < 0;  // when the music comes back
+            to_tell_ = to < 0 || from < 0 || (to_tell_ && to == from);  // at zero: when the music comes back
             if (to < 0) {
                 silent = true;
                 return;
             }
-            volume_ = std::max(silent || from < 0 ? to : airplay::Follow(volume, from, to), kMinVolume);
+            volume_ = std::max(silent ? to : from < 0 ? volume : airplay::Follow(volume, from, to), kMinVolume);
             silent = false;
             if (volume_ != volume) {
                 last_set_ms_ = now;
@@ -710,6 +740,7 @@ private:
             to_tell_ = phone_at_ >= 0 && steps != 0 && steps_unheard_ < kSteps;
             if (to_tell_) {
                 steps_unheard_++;
+                direction_ = steps > 0 ? 1 : -1;
                 SendCommand(steps > 0 ? "volumeup" : "volumedown");
                 last_told_ms_ = NowMs();
             }
@@ -722,27 +753,38 @@ private:
         sendto(s, data, size, MSG_DONTWAIT, (sockaddr*)&to, sizeof(to));
     }
 
-    // The phone's remote control (DACP). Waits a second at most, and the music goes on arriving. false = no answer
+    // The phone's remote control (DACP). Waits 2 s at most, and the music goes on arriving. false = no answer
     bool SendCommand(const char* command) {
         const uint16_t port = remote_port;
-        int s = port == 0 ? -1 : socket(AF_INET, SOCK_STREAM, 0);
+        int s = -1;
+        bool open = false;
+        for (int i = 0; i < 3 && port != 0 && !open; i++) {  // a phone that sleeps may miss the first call
+            if (s >= 0) {
+                close(s);
+            }
+            s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s < 0) {
+                break;
+            }
+            fcntl(s, F_SETFL, O_NONBLOCK);
+            sockaddr_in to = phone_address_;
+            to.sin_port = htons(port);
+            connect(s, (sockaddr*)&to, sizeof(to));
+            open = Wait(s, false);
+        }
         if (s < 0) {
             ESP_LOGW(TAG, "%s: the phone takes no commands", command);
             return false;
         }
-        fcntl(s, F_SETFL, O_NONBLOCK);
-        sockaddr_in to = phone_address_;
-        to.sin_port = htons(port);
-        connect(s, (sockaddr*)&to, sizeof(to));
         const std::string request = std::string("GET /ctrl-int/1/") + command + " HTTP/1.1\r\nHost: iPhone\r\nActive-Remote: " +
                                     active_remote_ + "\r\nConnection: close\r\n\r\n";
         char answer[16] = "";
-        if (Wait(s, false) && send(s, request.data(), request.size(), 0) == (int)request.size() && Wait(s, true)) {
+        if (open && send(s, request.data(), request.size(), 0) == (int)request.size() && Wait(s, true)) {
             recv(s, answer, sizeof(answer) - 1, 0);
         }
         ESP_LOGI(TAG, "%s: %s", command, answer[0] != '\0' ? answer : "no answer");
         close(s);
-        return answer[0] != '\0';
+        return strstr(answer, " 20") != nullptr;
     }
 
     bool Wait(int s, bool to_read) {
@@ -791,13 +833,23 @@ void AirPlay::Start() {
 }
 
 bool AirPlay::Send(const char* command) {
-    if (!connected || remote_port == 0) {
+    if (remote_port == 0) {
         return false;
     }
     pauses_left = -1;
+    answered = false;
     command_to_send = command;
-    return true;
+    for (int i = 0; i < 120 && !connected && !answered; i++) {  // who has left may be too far by now
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (connected || answered) {
+        return true;
+    }
+    command_to_send = kNoCommand;  // or it would wait for the next time
+    return false;
 }
+
+bool AirPlay::Connected() { return connected; }
 
 void AirPlay::Stop() { pauses_left = kPauses; }
 
