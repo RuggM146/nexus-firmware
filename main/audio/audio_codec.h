@@ -33,6 +33,8 @@ public:
     virtual void SetOutputVolume(int volume);
     // false: from here on the volume is for a while only, the one saved for the next start stays
     void SaveOutputVolume(bool save) { save_volume_ = save; }
+    // false = the volume is not the one of the user, but that of an alarm or a reminder
+    bool saves_output_volume() const { return save_volume_; }
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);

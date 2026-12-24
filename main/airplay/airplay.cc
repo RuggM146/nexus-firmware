@@ -15,13 +15,14 @@
 #include <psa/crypto.h>
 
 #include <atomic>
-#include <cmath>
 #include <mutex>
 #include <string>
 
 #include "airplay_key.h"
 #include "airplay_rules.h"
 #include "application.h"
+#include "audio_codec.h"
+#include "board.h"
 
 // How an iPhone talks to a classic AirPlay speaker (RAOP) was learnt from the receiver of philippe44
 // (MIT licence, https://github.com/philippe44/squeezelite-esp32)
@@ -37,12 +38,14 @@ constexpr uint16_t kPort = 5000, kControlPort = 6001, kTimingPort = 6002, kAudio
 constexpr size_t kMaxHead = 4096, kMaxBody = 4096;
 constexpr int kStartLevel = 100;   // packets to have before the sound starts: 0.8 s
 constexpr int kMaxLevel = 400;     // more than these are old: the board was busy with something else
+constexpr int kMinVolume = 10;     // the phone goes no lower: the voice of Nexus would be gone too
 constexpr uint32_t kGoneMs = 2000;  // without packets: the phone is in pause
 
 // Shared by the task that receives and the one that plays
 std::mutex buffer_mutex;
 Buffer buffer;
-std::atomic<int32_t> gain = 32768;
+std::atomic<bool> silent = false;         // the slider of the phone is all the way down
+std::atomic<int> volume_to_set = -1;      // on its way to the codec
 std::atomic<uint32_t> last_packet_ms = 0;
 std::atomic<bool> connected = false, stream_open = false, starts_again = false;
 constexpr char kNoCommand[] = "";
@@ -166,7 +169,11 @@ private:
     uint16_t phone_control_port_ = 0, phone_timing_port_ = 0;
     std::string input_;
     size_t to_skip_ = 0;  // the rest of a body that is not needed
-    std::string volume_ = "0.000000", active_remote_, remote_id_;
+    // The phone and the board have one volume. At the start it is the one of the board
+    int volume_ = -1;         // the last one that both know, -1 = the phone has not been told yet
+    int phone_volume_ = -1;   // what the phone has asked for, -1 = nothing new
+    uint32_t setup_ms_ = 0, last_set_ms_ = 0, last_told_ms_ = 0;
+    std::string active_remote_, remote_id_;
     psa_key_id_t key_ = 0;  // 0 = the phone sends the music in clear
     std::string iv_;
     bool format_ok_ = false;
@@ -377,13 +384,17 @@ private:
             close_after = true;
         } else if (method == "SET_PARAMETER") {
             if (auto volume = Line(body, "volume:"); !volume.empty()) {
-                volume_ = volume.substr(0, 16);
-                gain = airplay::Gain(volume_, [](float x) { return powf(10, x); });
-                ESP_LOGI(TAG, "Volume of the phone: %s dB", volume_.c_str());
+                const int wanted = airplay::Volume(volume.substr(0, 16));
+                ESP_LOGI(TAG, "Volume of the phone: %d", wanted);
+                silent = wanted < 0;
+                // Not before it knows the one of the board, nor when it only repeats what it was told
+                if (wanted >= 0 && volume_ >= 0 && NowMs() - last_told_ms_ > 500) {
+                    phone_volume_ = std::max(wanted, kMinVolume);
+                }
             }
         } else if (method == "GET_PARAMETER") {
             if (body.starts_with("volume")) {
-                answer_body = "volume: " + volume_ + "\r\n";
+                answer_body = "volume: " + airplay::Decibels(Board::GetInstance().GetAudioCodec()->output_volume()) + "\r\n";
                 headers += "Content-Type: text/parameters\r\nContent-Length: " + std::to_string(answer_body.size()) +
                            "\r\n";
             }
@@ -474,7 +485,9 @@ private:
             EndStream();
             return false;
         }
-        last_packet_ms = NowMs();
+        volume_ = phone_volume_ = -1;
+        silent = false;
+        last_packet_ms = setup_ms_ = NowMs();
         connected = true;
         new_music_ = true;
         return true;
@@ -579,11 +592,42 @@ private:
             sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(kNamesPort), .sin_addr = {inet_addr(kEverybody)}};
             sendto(names_, question.data(), question.size(), MSG_DONTWAIT, (sockaddr*)&to, sizeof(to));
         }
+        if (audio_ >= 0) {
+            ShareVolume(now);
+        }
         if (const std::string_view command = command_to_send.exchange(kNoCommand); !command.empty()) {
             SendCommand(command.data());
             if (command == "nextitem" || command == "previtem") {
                 SendCommand("play");  // whoever asked for it by voice had stopped the music with "Nexus"
             }
+        }
+    }
+
+    void ShareVolume(uint32_t now) {
+        auto codec = Board::GetInstance().GetAudioCodec();
+        if (volume_to_set >= 0 || !codec->saves_output_volume()) {
+            return;
+        }
+        if (phone_volume_ >= 0) {
+            if (now - last_set_ms_ >= 100) {  // a finger on the slider sends dozens of them
+                last_set_ms_ = now;
+                volume_to_set = volume_ = phone_volume_;
+                phone_volume_ = -1;
+                // It writes to the flash memory: this task cannot, its stack is in PSRAM
+                Application::GetInstance().Schedule([codec]() {
+                    if (codec->saves_output_volume() && codec->output_volume() != volume_to_set) {
+                        codec->SetOutputVolume(volume_to_set);
+                    }
+                    volume_to_set = -1;
+                });
+            }
+            return;
+        }
+        const int volume = codec->output_volume();
+        if (volume != volume_ && (remote_port != 0 || now - setup_ms_ > 2000)) {
+            volume_ = volume;
+            SendCommand(("setproperty?dmcp.device-volume=" + airplay::Decibels(volume)).c_str());
+            last_told_ms_ = NowMs();
         }
     }
 
@@ -757,9 +801,9 @@ bool AirPlayStream::Read(std::vector<int16_t>& pcm) {
             }
         }
         lost_ += size == 0;
-        const int32_t volume = gain;
+        const int volume = silent ? 0 : 1;
         for (int i = 0; i < airplay::kFrames; i++) {
-            samples_[i] = (samples_[2 * i] + samples_[2 * i + 1]) * volume >> 16;  // the two channels in one
+            samples_[i] = (samples_[2 * i] + samples_[2 * i + 1]) * volume / 2;  // the two channels in one
         }
         uint32_t count = airplay::kFrames;
         if (packets == 0) {

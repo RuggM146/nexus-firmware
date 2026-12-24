@@ -13,7 +13,6 @@
 #include "../../../../update_rules.h"
 
 #include <cassert>
-#include <cmath>
 #include <cstdio>
 #include <set>
 #include <vector>
@@ -887,9 +886,10 @@ static void TestAirPlayText() {
     auto transport = Line(head, "Transport:");
     assert(Number(transport, "control_port=", 65535) == 6001 && Number(transport, "timing_port=", 65535) == -1);
     assert(Number("seq=", "seq=", 9) == -1 && Number("99999999999999999999", "", 1 << 24) == -1 && Number("0", "", 9) == 0);
-    auto power = [](float x) { return powf(10, x); };
-    assert(Gain("0.0", power) == 32768 && Gain("-144.0", power) == 0 && Gain("9", power) == 32768);
-    assert(Gain("-15", power) == 13818 && Gain("-30", power) == 1036 && Gain("nan", power) == Gain("-30", power) && Gain("-31", power) == Gain("-30", power));
+    assert(Volume("0.000000") == 100 && Volume("-144.000000") == -1 && Volume("-15") == 50 && Volume("-30") == 0);
+    assert(Volume("9") == 100 && Volume("-31") == 0 && Volume("nan") == 0 && Volume("-inf") == -1);
+    assert(Decibels(100) == "-0.0" && Decibels(0) == "-144.0" && Decibels(-5) == "-144.0" && Decibels(200) == "-0.0");
+    for (int v = 1; v <= 100; v++) assert(Volume(Decibels(v)) == v);  // or the two would run after each other
 
     uint8_t block[16] = {0x20};
     assert(ValidBlock(block, 16) && !ValidBlock(block, 7));
