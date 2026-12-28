@@ -62,6 +62,8 @@ std::atomic<int> pauses_left = -1;        // >= 0: the music was stopped here, a
 constexpr char kNoCommand[] = "";
 std::atomic<const char*> command_to_send = kNoCommand;
 std::atomic<bool> answered = false;       // ... and heard by the phone
+std::atomic<bool> reached = false;        // it has heard "next" while it was away: "play" follows
+std::atomic<bool> raised = false;         // the volume, by hand or by voice: a phone at zero comes back with sound
 std::atomic<uint16_t> remote_port = 0;    // where the phone takes commands, 0 = not known
 std::atomic<int> announcements = 0;       // still to be made, one a second
 
@@ -671,6 +673,7 @@ private:
         }
         if (const std::string_view command = command_to_send.exchange(kNoCommand); !command.empty()) {
             const bool heard = command == "play" || SendCommand(command.data());
+            reached = heard && command != "play";
             // Also after another song: whoever asked for it by voice had stopped the music with "Nexus"
             for (int i = 0; i < (audio_ >= 0 ? kPlays : heard ? 1 : 0) && pauses_left < 0 && !answered; i++) {
                 answered = SendCommand("play");
@@ -699,8 +702,10 @@ private:
             return;  // the phone is still saying the one it remembers from the last time
         }
         if (volume != volume_) {  // the board has moved last
-            silent = silent || (volume_ < 0 && phone_volume_ == -1);  // it was at zero, and has only come back
-            steps_unheard_ = 0;
+            if (volume_ < 0 && !raised.exchange(false) && phone_volume_ == -1) {
+                silent = true;  // it was at zero, and has only come back
+            }
+            steps_unheard_ = std::min(steps_unheard_, 1);  // the answer to one may still be on its way
             if (phone_volume_ != kNothing) {
                 phone_at_ = std::max(phone_volume_, 0);
                 phone_volume_ = kNothing;
@@ -714,10 +719,12 @@ private:
             phone_at_ = std::max(to, 0);
             to_tell_ = to < 0 || from < 0 || (to_tell_ && to == from);  // at zero: when the music comes back
             if (to < 0) {
+                raised = false;
                 silent = true;
                 return;
             }
-            volume_ = std::max(silent ? to : from < 0 ? volume : airplay::Follow(volume, from, to), kMinVolume);
+            volume_ = std::max(silent ? to : from < 0 ? volume : airplay::Follow(volume, from, to),
+                               std::min(volume, kMinVolume));  // never louder because of it
             silent = false;
             if (volume_ != volume) {
                 last_set_ms_ = now;
@@ -837,12 +844,12 @@ bool AirPlay::Send(const char* command) {
         return false;
     }
     pauses_left = -1;
-    answered = false;
+    answered = reached = false;
     command_to_send = command;
-    for (int i = 0; i < 120 && !connected && !answered; i++) {  // who has left may be too far by now
+    for (int i = 0; i < 120 && !connected && !answered && !reached; i++) {  // who has left may be too far by now
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    if (connected || answered) {
+    if (connected || answered || reached) {
         return true;
     }
     command_to_send = kNoCommand;  // or it would wait for the next time
@@ -853,7 +860,10 @@ bool AirPlay::Connected() { return connected; }
 
 void AirPlay::Stop() { pauses_left = kPauses; }
 
-void AirPlay::Unmute() { silent = false; }
+void AirPlay::Unmute() {
+    raised = true;
+    silent = false;
+}
 
 AirPlayStream::AirPlayStream(int rate) : rate_(rate), packet_(2 * Buffer::kBytes), samples_(2 * airplay::kFrames) {
     stream_open = true;
